@@ -444,6 +444,10 @@
 @interface TTKTabBarLiquidGlassConfig : NSObject
 + (BOOL)liquidGlassABEnabled;
 + (BOOL)isLiquidGlassTabBarAllowed;
++ (BOOL)nonFullScreenLiquidGlassEnabled;
++ (BOOL)scrollScaleEnabled;
++ (BOOL)pillFirstDeferredTabSwitchEnabled;
++ (NSInteger)liquidGlassTabBarLaunchOpt;
 @end
 
 @interface TTKProfileViewsVisitor : NSObject

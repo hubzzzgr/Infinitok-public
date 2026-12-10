@@ -8,6 +8,9 @@
 #import "ContributorsViewController.h"
 #import "AppIconViewController.h"
 #import "GhostModeViewController.h"
+#import "BHIManager.h"
+#import "OfflineVideoConfiguration.h"
+#import <stdint.h>
 #import <QuartzCore/QuartzCore.h>
 
 typedef NS_ENUM(NSInteger, InfinitokSettingsRowType) {
@@ -27,9 +30,24 @@ typedef NS_ENUM(NSInteger, InfinitokSettingsRowType) {
     InfinitokSettingsRowTypeGhostModeNav,
     InfinitokSettingsRowTypeHideUIButtonMode,
     InfinitokSettingsRowTypeAction,
+    InfinitokSettingsRowTypeLiquidGlassLaunchOption,
+    InfinitokSettingsRowTypeOfflineVideoTarget,
+    InfinitokSettingsRowTypeOpenFLEX,
 };
 
 extern void InfinitokPerformSettingsAction(NSString *action, UIViewController *presenter);
+
+@protocol InfinitokFLEXManager <NSObject>
++ (id<InfinitokFLEXManager>)sharedManager;
+- (void)showExplorer;
+@end
+
+static Class<InfinitokFLEXManager> InfinitokFLEXManagerClass(void) {
+    Class manager = NSClassFromString(@"FLEXManager");
+    if (![manager respondsToSelector:@selector(sharedManager)] ||
+        ![manager instancesRespondToSelector:@selector(showExplorer)]) return Nil;
+    return (Class<InfinitokFLEXManager>)manager;
+}
 
 @interface InfinitokSettingsRow : NSObject
 @property (nonatomic, assign) InfinitokSettingsRowType type;
@@ -403,6 +421,13 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
             row.defaultsKey = @"enable_liquid_glass_tab_bar";
             row.titleKey = @"settings.liquid_glass_tab_bar.title";
             row.detailKey = @"settings.liquid_glass_tab_bar.detail";
+            [rows addObject:row];
+        }
+        {
+            InfinitokSettingsRow *row = [InfinitokSettingsRow new];
+            row.type = InfinitokSettingsRowTypeLiquidGlassLaunchOption;
+            row.titleKey = @"settings.glass_launch_option.title";
+            row.detailKey = @"settings.glass_launch_option.detail";
             [rows addObject:row];
         }
         {
@@ -907,6 +932,17 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
 
     {
         InfinitokSettingsSection *section = [InfinitokSettingsSection new];
+        section.titleKey = @"section.offline_videos";
+        InfinitokSettingsRow *row = [InfinitokSettingsRow new];
+        row.type = InfinitokSettingsRowTypeOfflineVideoTarget;
+        row.titleKey = @"settings.offline_video_target.title";
+        row.detailKey = @"settings.offline_video_target.detail";
+        section.rows = @[row];
+        [sections addObject:section];
+    }
+
+    {
+        InfinitokSettingsSection *section = [InfinitokSettingsSection new];
         section.titleKey = @"section.other";
         NSMutableArray<InfinitokSettingsRow *> *rows = [NSMutableArray array];
         {
@@ -979,6 +1015,12 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
             InfinitokSettingsRow *row = [InfinitokSettingsRow new];
             row.type = InfinitokSettingsRowTypeContributorsNav;
             row.titleKey = @"settings.contributors.title";
+            [rows addObject:row];
+        }
+        if (InfinitokFLEXManagerClass()) {
+            InfinitokSettingsRow *row = [InfinitokSettingsRow new];
+            row.type = InfinitokSettingsRowTypeOpenFLEX;
+            row.titleKey = @"settings.open_flex.title";
             [rows addObject:row];
         }
         section.rows = rows;
@@ -1142,6 +1184,24 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
     InfinitokSettingsRow *row = [self rowAtIndexPath:indexPath];
 
     switch (row.type) {
+        case InfinitokSettingsRowTypeLiquidGlassLaunchOption:
+        case InfinitokSettingsRowTypeOfflineVideoTarget: {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+            cell.textLabel.text = IKLocalize(row.titleKey);
+            cell.detailTextLabel.numberOfLines = 0;
+            cell.detailTextLabel.text = row.type == InfinitokSettingsRowTypeOfflineVideoTarget
+                ? [self offlineVideoTargetStatus]
+                : ([BHIManager liquidGlassTabBarLaunchOption].stringValue ?: IKLocalize(@"settings.use_tiktok_default"));
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        case InfinitokSettingsRowTypeOpenFLEX: {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.textLabel.text = IKLocalize(row.titleKey);
+            cell.textLabel.textColor = self.view.tintColor;
+            return cell;
+        }
+
         case InfinitokSettingsRowTypeSwitch:
             return [self createSwitchCellWithTitle:IKLocalize(row.titleKey)
                                             Detail:IKLocalize(row.detailKey)
@@ -1281,6 +1341,20 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
     InfinitokSettingsRow *row = [self rowAtIndexPath:indexPath];
 
     switch (row.type) {
+        case InfinitokSettingsRowTypeLiquidGlassLaunchOption:
+        case InfinitokSettingsRowTypeOfflineVideoTarget:
+            [self editIntegerSetting:row];
+            break;
+        case InfinitokSettingsRowTypeOpenFLEX: {
+            Class<InfinitokFLEXManager> flex = InfinitokFLEXManagerClass();
+            if (!flex) break;
+            [self dismissSettingsWithCompletion:^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[flex sharedManager] showExplorer];
+                });
+            }];
+            break;
+        }
         case InfinitokSettingsRowTypeRegionNav: {
             CountryTable *countryTable = [[CountryTable alloc] init];
             UINavigationController *navController = [[UINavigationController alloc] initWithRootViewController:countryTable];
@@ -1430,6 +1504,64 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
     }
 }
 
+- (NSString *)offlineVideoTargetStatus {
+    NSNumber *requested = [BHIManager offlineVideoDownloadTarget];
+    if (!requested) return IKLocalize(@"settings.use_tiktok_default");
+
+    NSNumber *effective = InfinitokEffectiveOfflineVideoCount();
+    if (!effective) {
+        return [NSString stringWithFormat:IKLocalize(@"settings.offline_video_target.unavailable"), requested];
+    }
+    if ([effective isEqualToNumber:requested]) {
+        return [NSString stringWithFormat:IKLocalize(@"settings.offline_video_target.accepted"), effective];
+    }
+    return [NSString stringWithFormat:IKLocalize(@"settings.offline_video_target.adjusted"), requested, effective];
+}
+
+- (void)editIntegerSetting:(InfinitokSettingsRow *)row {
+    BOOL offline = row.type == InfinitokSettingsRowTypeOfflineVideoTarget;
+    NSNumber *current = offline ? [BHIManager offlineVideoDownloadTarget] : [BHIManager liquidGlassTabBarLaunchOption];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:IKLocalize(row.titleKey)
+                                                                   message:IKLocalize(row.detailKey)
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = current.stringValue;
+        field.keyboardType = offline ? UIKeyboardTypeNumberPad : UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:IKLocalize(@"common.cancel") style:UIAlertActionStyleCancel handler:nil]];
+    if (current) {
+        [alert addAction:[UIAlertAction actionWithTitle:IKLocalize(@"settings.use_tiktok_default") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self saveIntegerSetting:nil offline:offline];
+        }]];
+    }
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:IKLocalize(@"common.save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *input = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+        NSScanner *scanner = [NSScanner scannerWithString:input];
+        long long value = 0;
+        long long minimum = offline ? 1 : INT32_MIN;
+        if ([scanner scanLongLong:&value] && scanner.isAtEnd && value >= minimum && value <= INT32_MAX) {
+            [self saveIntegerSetting:@(value) offline:offline];
+        } else {
+            NSString *key = offline ? @"settings.offline_video_target.invalid" : @"settings.glass_launch_option.invalid";
+            UIAlertController *error = [UIAlertController alertControllerWithTitle:IKLocalize(key) message:nil preferredStyle:UIAlertControllerStyleAlert];
+            [error addAction:[UIAlertAction actionWithTitle:IKLocalize(@"common.ok") style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:error animated:YES completion:nil];
+        }
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)saveIntegerSetting:(NSNumber *)value offline:(BOOL)offline {
+    if (offline) {
+        [BHIManager setOfflineVideoDownloadTarget:value];
+        InfinitokApplyOfflineVideoTarget();
+    } else {
+        [BHIManager setLiquidGlassTabBarLaunchOption:value];
+    }
+    [self.staticTable reloadData];
+}
+
 - (NSString *)hideUIButtonModeDisplayName {
     NSString *mode = [[NSUserDefaults standardUserDefaults] stringForKey:@"hide_ui_button_mode"];
     if ([mode isEqualToString:@"all"]) {
@@ -1527,10 +1659,17 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
 }
 
 - (void)infinitokDismissSettings {
+    [self dismissSettingsWithCompletion:nil];
+}
 
+- (void)dismissSettingsWithCompletion:(void (^)(void))completion {
     self.infinitokIsDismissing = YES;
     if (self.searchController.isActive) {
         self.searchController.active = NO;
+    }
+    if (completion) {
+        [self dismissViewControllerAnimated:YES completion:completion];
+        return;
     }
     CATransition *transition = [CATransition animation];
     transition.duration = 0.3;

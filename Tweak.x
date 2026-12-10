@@ -5,6 +5,8 @@
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
 #import <string.h>
+#import <limits.h>
+#import "OfflineVideoConfiguration.h"
 
 NSArray *jailbreakPaths;
 
@@ -114,6 +116,8 @@ static NSString *InfinitokFormattedFakeCount(NSString *userDefaultsKey) {
 }
 
 static UIViewController *InfinitokTopVC(UIViewController *vc);
+static BOOL InfinitokGlassDiagnosticsEnabled(void);
+static void InfinitokInstallGlassConfigHooks(void);
 
 static UIWindow *sInfinitokAlertWindow = nil;
 static void showConfirmationWithCancel(void (^okHandler)(void), void (^cancelHandler)(void)) {
@@ -632,7 +636,9 @@ static void InfinitokAddStoryViewCountLabel(UIViewController *controller) {
 
 %hook AppDelegate
 - (_Bool)application:(UIApplication *)application didFinishLaunchingWithOptions:(id)arg2 {
+    InfinitokInstallGlassConfigHooks();
     %orig;
+    InfinitokApplyOfflineVideoTarget();
     if (![[NSUserDefaults standardUserDefaults] objectForKey:@"InfinitokFirstRun"]) {
         [[NSUserDefaults standardUserDefaults] setValue:@"InfinitokFirstRun" forKey:@"InfinitokFirstRun"];
         [[NSUserDefaults standardUserDefaults] setBool:true forKey:@"hide_ads"];
@@ -3949,15 +3955,6 @@ static void InfinitokGhostReport(InfinitokGhostFeature feature, NSString *userID
     }
 }
 
-%hook TTKTabBarLiquidGlassConfig
-+ (BOOL)liquidGlassABEnabled {
-    return [BHIManager enableLiquidGlassTabBar] ? YES : %orig;
-}
-+ (BOOL)isLiquidGlassTabBarAllowed {
-    return [BHIManager enableLiquidGlassTabBar] ? YES : %orig;
-}
-%end
-
 %hook TTKProfileOtherViewController
 - (void)viewDidAppear:(BOOL)animated {
     NSString *userID = InfinitokGhostHasExclusions(InfinitokGhostProfileViews)
@@ -5134,6 +5131,19 @@ static void InfinitokHideTabText(UIView *bar) {
         }
     }
 }
+static void InfinitokLogTabBarInitialization(UIView *bar) {
+    if (!InfinitokGlassDiagnosticsEnabled()) return;
+    NSString *className = NSStringFromClass(bar.class);
+    if (!InfinitokFirstTime([@"glass-layout|" stringByAppendingString:className])) return;
+
+    NSMutableArray<NSString *> *children = [NSMutableArray array];
+    for (UIView *child in bar.subviews) [children addObject:NSStringFromClass(child.class)];
+    ITLog("glassbar", @"First %@ layout: override=%d iOS=%@ UIKit glass=%d glass views=%d bounds=%@ children=%@ uptime=%.3f s",
+          className, [BHIManager enableLiquidGlassTabBar], UIDevice.currentDevice.systemVersion,
+          objc_getClass("UIGlassEffect") != Nil, InfinitokIsGlassBar(bar),
+          NSStringFromCGRect(bar.bounds), [children componentsJoinedByString:@", "], NSProcessInfo.processInfo.systemUptime);
+}
+
 static void InfinitokInstallTabBarFit(void) {
     Class bar = NSClassFromString(@"TTKTabBar");
     SEL ls = NSSelectorFromString(@"layoutSubviews");
@@ -5141,6 +5151,7 @@ static void InfinitokInstallTabBarFit(void) {
     __block IMP orig = NULL;
     orig = InfinitokReplaceInstance(bar, ls, ^(UIView *v) {
         if (orig) ((void (*)(id, SEL))orig)(v, ls);
+        InfinitokLogTabBarInitialization(v);
         static BOOL busy = NO;
         if (busy) return;
 
@@ -5172,6 +5183,7 @@ static void InfinitokInstallTabBarFit(void) {
             __block IMP fo = NULL;
             fo = InfinitokReplaceInstance(fk, fl, ^(UIView *v) {
                 if (fo) ((void (*)(id, SEL))fo)(v, fl);
+                InfinitokLogTabBarInitialization(v);
                 @try { UIView *tk = InfinitokSiblingOfClass(v, @"TTKTabBar"); InfinitokFixLens(v, tk); [[InfinitokLensTicker shared] kick:v tik:tk]; } @catch (__unused id e) {}
             });
             ITLog("glassbar", @"hooked TTKFakeTabBar layoutSubviews");
@@ -5208,6 +5220,83 @@ static void InfinitokForcePadGates(void) {
 }
 
 static void InfinitokForceClassValue(NSString *cn, NSString *sn, uintptr_t value, BOOL (^gate)(void));
+static BOOL InfinitokGlassDiagnosticsEnabled(void) {
+    return [BHIManager enableLiquidGlassTabBar] || InfinitokDebugLoggingEnabled();
+}
+
+#define INFINITOK_GLASS_GETTER(TYPE, ACCESSOR, MIN_VALUE, MAX_VALUE) do { \
+    TYPE (^block)(id) = ^TYPE(id receiver) { \
+        BOOL enabled = [BHIManager enableLiquidGlassTabBar]; \
+        NSNumber *override = enabled ? (launchOption ? [BHIManager liquidGlassTabBarLaunchOption] : @YES) : nil; \
+        BOOL force = override && override.longLongValue >= (MIN_VALUE) && override.longLongValue <= (MAX_VALUE); \
+        TYPE result = force ? [override ACCESSOR] : ((TYPE (*)(id, SEL))original)(receiver, selector); \
+        if (InfinitokGlassDiagnosticsEnabled() && InfinitokFirstTime([@"glass-config|" stringByAppendingString:name])) { \
+            ITLog("glassbar", @"+%@ returned %@ (%@) at system uptime %.3f s", name, @(result), \
+                  force ? @"override" : @"TikTok", NSProcessInfo.processInfo.systemUptime); \
+        } \
+        return result; \
+    }; \
+    class_replaceMethod(meta, selector, imp_implementationWithBlock(block), method_getTypeEncoding(method)); \
+} while (0)
+
+static void InfinitokInstallGlassConfigHooks(void) {
+    static BOOL installed;
+    if (installed) return;
+
+    Class config = objc_getClass("TTKTabBarLiquidGlassConfig");
+    if (!config) {
+        if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"TTKTabBarLiquidGlassConfig unavailable");
+        return;
+    }
+    installed = YES;
+    Class meta = object_getClass(config);
+    NSArray<NSString *> *getters = @[
+        @"liquidGlassABEnabled",
+        @"isLiquidGlassTabBarAllowed",
+        @"nonFullScreenLiquidGlassEnabled",
+        @"scrollScaleEnabled",
+        @"pillFirstDeferredTabSwitchEnabled",
+        @"liquidGlassTabBarLaunchOpt"
+    ];
+    for (NSString *name in getters) {
+        SEL selector = NSSelectorFromString(name);
+        Method method = class_getClassMethod(config, selector);
+        if (!method || method_getNumberOfArguments(method) != 2) {
+            if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"+%@ unavailable", name);
+            continue;
+        }
+
+        BOOL launchOption = [name isEqualToString:@"liquidGlassTabBarLaunchOpt"];
+        char returnType[8] = {0};
+        method_getReturnType(method, returnType, sizeof(returnType));
+        IMP original = method_getImplementation(method);
+        if (!launchOption && returnType[0] == 'B') {
+            INFINITOK_GLASS_GETTER(BOOL, boolValue, 0, 1);
+        } else if (!launchOption && returnType[0] == 'c') {
+            INFINITOK_GLASS_GETTER(signed char, charValue, 0, 1);
+        } else if (launchOption && returnType[0] == 'i') {
+            INFINITOK_GLASS_GETTER(int, intValue, INT_MIN, INT_MAX);
+        } else if (launchOption && returnType[0] == 'I') {
+            INFINITOK_GLASS_GETTER(unsigned int, unsignedIntValue, 0, UINT_MAX);
+        } else if (launchOption && returnType[0] == 'l') {
+            INFINITOK_GLASS_GETTER(long, longValue, LONG_MIN, LONG_MAX);
+        } else if (launchOption && returnType[0] == 'L') {
+            INFINITOK_GLASS_GETTER(unsigned long, unsignedLongValue, 0, LONG_MAX);
+        } else if (launchOption && returnType[0] == 'q') {
+            INFINITOK_GLASS_GETTER(long long, longLongValue, LLONG_MIN, LLONG_MAX);
+        } else if (launchOption && returnType[0] == 'Q') {
+            INFINITOK_GLASS_GETTER(unsigned long long, unsignedLongLongValue, 0, LLONG_MAX);
+        } else {
+            if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"+%@ unsupported return type %s", name, returnType);
+            continue;
+        }
+
+        if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"Installed +%@ (%s)", name, returnType);
+    }
+}
+
+#undef INFINITOK_GLASS_GETTER
+
 static void InfinitokInstallABExperiments(void) {
 
     InfinitokForceABClassMethod(@"tux_profile_icon_update", 1, ^BOOL{ return [BHIManager forceNewProfileUI]; });
@@ -6306,6 +6395,7 @@ static void InfinitokInstallPortFeatures(void) {
 }
 
 %ctor {
+    InfinitokInstallGlassConfigHooks();
     jailbreakPaths = @[
         @"/Applications/Cydia.app", @"/Applications/blackra1n.app",
         @"/Applications/FakeCarrier.app", @"/Applications/Icy.app",
