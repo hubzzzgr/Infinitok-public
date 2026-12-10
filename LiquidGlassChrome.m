@@ -5,31 +5,12 @@
 #import <mach-o/dyld.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
-#import <substrate.h>
 #import <string.h>
 
-typedef bool (__attribute__((swiftcall)) *GlassPredicate)(void);
-
-static GlassPredicate originalGlassAllowed;
-static GlassPredicate nativeGlassEligibility;
 static BOOL glassEnabledAtLaunch;
 
 static BOOL GlassLogEnabled(void) {
     return glassEnabledAtLaunch || InfinitokDebugLoggingEnabled();
-}
-
-static bool __attribute__((swiftcall)) GlassAllowed(void) {
-    if (!originalGlassAllowed) return false;
-    bool native = originalGlassAllowed();
-    if (!glassEnabledAtLaunch || native) return native;
-
-    // Keep the app's cached platform, window and form-factor eligibility checks.
-    bool eligible = nativeGlassEligibility();
-    static dispatch_once_t logged;
-    dispatch_once(&logged, ^{
-        ITLog("glassbar", @"Swift gate native experiment=%d platform/window eligible=%d", native, eligible);
-    });
-    return eligible;
 }
 
 static BOOL GlassMatchIMP(Class cls, SEL selector, BOOL classMethod, NSInteger slide, uintptr_t address) {
@@ -173,6 +154,35 @@ static void GlassLogProviderCandidates(NSArray<NSNumber *> *gateCalls, NSArray<N
           GlassCallSymbols(gateCalls, slide), GlassCallSymbols(experimentCalls, slide), GlassCallSymbols(shared.array, slide));
 }
 
+static void GlassApplyEligibleExperimentOverride(const struct mach_header_64 *image, NSInteger slide) {
+    const uintptr_t eligibilityBranch = 0x1eea9db4;
+    const uintptr_t eligibleResult = 0x1eea9dd8;
+    // Stock TBZ branches over the eligible result to the separate false return.
+    if (GlassReadInstruction(image, eligibilityBranch, slide) != 0x36000160 ||
+        GlassReadInstruction(image, eligibleResult, slide) != 0x12000280 ||
+        GlassReadInstruction(image, eligibleResult + 4, slide) != 0x14000002 ||
+        GlassReadInstruction(image, eligibleResult + 8, slide) != 0x52800000) {
+        ITLog("glassbar", @"Swift gate result and eligibility instructions did not match build 481032");
+        return;
+    }
+
+    // Use the loader's code-patch API rather than modifying page protections ourselves.
+    typedef void (*GlassMemoryPatch)(void *, const void *, size_t);
+    GlassMemoryPatch patchMemory = (GlassMemoryPatch)dlsym(RTLD_DEFAULT, "MSHookMemory");
+    if (!patchMemory) {
+        ITError("glassbar", @"MSHookMemory unavailable; keeping the native Swift gate");
+        return;
+    }
+
+    const uint32_t enabledResult = 0x52800020; // mov w0, #1
+    patchMemory((void *)(eligibleResult + slide), &enabledResult, sizeof(enabledResult));
+    if (GlassReadInstruction(image, eligibleResult, slide) == enabledResult) {
+        ITLog("glassbar", @"Installed eligible-only Swift result patch on MusicallyCore 481032");
+    } else {
+        ITError("glassbar", @"MSHookMemory did not write the eligible Swift result");
+    }
+}
+
 static void GlassInstallVerifiedSwiftGate(void) {
     static BOOL examined;
     if (examined || !GlassLogEnabled()) return;
@@ -240,13 +250,7 @@ static void GlassInstallVerifiedSwiftGate(void) {
     if (!GlassValidatePrecheck(image, gateCalls, precheck, slide)) return;
 
     if (!glassEnabledAtLaunch || !objc_getClass("UIGlassEffect")) return;
-    nativeGlassEligibility = (GlassPredicate)(precheck + slide);
-    MSHookFunction((void *)(nativeGate + slide), (void *)GlassAllowed, (void **)&originalGlassAllowed);
-    if (originalGlassAllowed) {
-        ITLog("glassbar", @"Installed Swift gate on MusicallyCore 481032 with native eligibility");
-    } else {
-        ITError("glassbar", @"Substrate did not supply an original Swift gate");
-    }
+    GlassApplyEligibleExperimentOverride(image, slide);
 }
 
 static char GlassLastStyleKey;
