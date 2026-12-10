@@ -57,16 +57,102 @@ static BOOL GlassImageContains(const struct mach_header_64 *image, uintptr_t add
     return NO;
 }
 
+static int64_t GlassSignExtend(uint32_t value, uint32_t signBit) {
+    return (int64_t)(value ^ signBit) - signBit;
+}
+
+static uintptr_t GlassBranchTarget(uintptr_t pc, uint32_t instruction) {
+    return pc + GlassSignExtend(instruction & 0x03ffffff, 0x02000000) * 4;
+}
+
+static uint32_t GlassReadInstruction(const struct mach_header_64 *image, uintptr_t pc, NSInteger slide) {
+    if (pc % sizeof(uint32_t) ||
+        !GlassImageContains(image, pc, sizeof(uint32_t), VM_PROT_READ | VM_PROT_EXECUTE)) return 0;
+    return *(const uint32_t *)(pc + slide);
+}
+
+// Recognize an ARM64 linker thunk and read its rebased pointer slot.
+// An arbitrary function body is never executed as part of the lookup.
+static uintptr_t GlassReadVeneerTarget(const struct mach_header_64 *image, uintptr_t pc, NSInteger slide) {
+    uint32_t first = GlassReadInstruction(image, pc, slide);
+    if ((first & 0xfc000000) == 0x14000000) return GlassBranchTarget(pc, first);
+    if ((first & 0x9f000000) != 0x90000000) return 0;
+
+    unsigned addressRegister = first & 31;
+    if (addressRegister < 8 || addressRegister > 17) return 0;
+    uint32_t pages = ((first >> 5) & 0x7ffff) << 2 | ((first >> 29) & 3);
+    uintptr_t address = (pc & ~(uintptr_t)0xfff) + GlassSignExtend(pages, 0x100000) * 4096;
+
+    pc += sizeof(uint32_t);
+    uint32_t next = GlassReadInstruction(image, pc, slide);
+    if ((next & 0xff800000) == 0x91000000) {
+        if (((next >> 5) & 31) != addressRegister || (next & 31) != addressRegister) return 0;
+        address += ((next >> 10) & 0xfff) << ((next & (1u << 22)) ? 12 : 0);
+        pc += sizeof(uint32_t);
+        next = GlassReadInstruction(image, pc, slide);
+    }
+
+    if ((next & 0xffc00000) == 0xf9400000) {
+        unsigned branchRegister = next & 31;
+        if (((next >> 5) & 31) != addressRegister || branchRegister < 8 || branchRegister > 17) return 0;
+        uintptr_t slot = address + ((next >> 10) & 0xfff) * sizeof(uintptr_t);
+        if (slot % sizeof(uintptr_t) || !GlassImageContains(image, slot, sizeof(uintptr_t), VM_PROT_READ)) return 0;
+        uintptr_t target = *(const uintptr_t *)(slot + slide);
+        if (!target) return 0;
+        address = target - slide;
+        addressRegister = branchRegister;
+        next = GlassReadInstruction(image, pc + sizeof(uint32_t), slide);
+    }
+
+    uint32_t branch = 0xd61f0000 | addressRegister << 5;
+    return next == branch ? address : 0;
+}
+
+static uintptr_t GlassResolveCall(const struct mach_header_64 *image, uintptr_t address,
+                                  uintptr_t verifiedEntry, NSInteger slide) {
+    for (NSUInteger hop = 0; hop < 4; hop++) {
+        if (address == verifiedEntry) return address;
+        if (!GlassReadInstruction(image, address, slide)) return 0;
+        uintptr_t target = GlassReadVeneerTarget(image, address, slide);
+        if (!target) return address;
+        if (target == address) return 0;
+        address = target;
+    }
+    return address == verifiedEntry ? address : 0;
+}
+
 static NSArray<NSNumber *> *GlassDirectCalls(uintptr_t start, uintptr_t end, NSInteger slide) {
     NSMutableArray<NSNumber *> *calls = [NSMutableArray array];
     for (uintptr_t address = start; address < end; address += sizeof(uint32_t)) {
         uint32_t instruction = *(const uint32_t *)(address + slide);
-        if ((instruction & 0xfc000000) != 0x94000000) continue;
-        int64_t displacement = instruction & 0x03ffffff;
-        if (displacement & 0x02000000) displacement -= 0x04000000;
-        [calls addObject:@(address + displacement * 4)];
+        if ((instruction & 0xfc000000) == 0x94000000) {
+            [calls addObject:@(GlassBranchTarget(address, instruction))];
+        }
     }
     return calls;
+}
+
+static BOOL GlassValidatePrecheck(const struct mach_header_64 *image, NSArray<NSNumber *> *calls,
+                                 uintptr_t precheck, NSInteger slide) {
+    NSMutableArray<NSString *> *resolved = [NSMutableArray array];
+    for (NSNumber *call in calls) {
+        uintptr_t address = call.unsignedLongLongValue;
+        uintptr_t destination = GlassResolveCall(image, address, precheck, slide);
+        if (destination == precheck) {
+            ITLog("glassbar", @"Verified Swift precheck: call target 0x%lx resolves to 0x%lx",
+                  (unsigned long)address, (unsigned long)precheck);
+            return YES;
+        }
+        [resolved addObject:[NSString stringWithFormat:@"0x%lx → 0x%lx (%08x %08x %08x %08x)",
+                             (unsigned long)address, (unsigned long)destination,
+                             GlassReadInstruction(image, address, slide),
+                             GlassReadInstruction(image, address + 4, slide),
+                             GlassReadInstruction(image, address + 8, slide),
+                             GlassReadInstruction(image, address + 12, slide)]];
+    }
+    ITLog("glassbar", @"Swift gate precheck call at 0x%lx was not verified. Resolved calls: %@",
+          (unsigned long)precheck, [resolved componentsJoinedByString:@", "]);
+    return NO;
 }
 
 static NSArray<NSString *> *GlassCallSymbols(NSArray<NSNumber *> *calls, NSInteger slide) {
@@ -151,10 +237,7 @@ static void GlassInstallVerifiedSwiftGate(void) {
     NSArray<NSNumber *> *gateCalls = GlassDirectCalls(nativeGate, precheck, slide);
     NSArray<NSNumber *> *experimentCalls = GlassDirectCalls(keyReadStart, keyReadEnd, slide);
     GlassLogProviderCandidates(gateCalls, experimentCalls, slide);
-    if (![gateCalls containsObject:@(precheck)]) {
-        ITLog("glassbar", @"Swift gate precheck call at 0x%lx was not verified", (unsigned long)precheck);
-        return;
-    }
+    if (!GlassValidatePrecheck(image, gateCalls, precheck, slide)) return;
 
     if (!glassEnabledAtLaunch || !objc_getClass("UIGlassEffect")) return;
     nativeGlassEligibility = (GlassPredicate)(precheck + slide);
