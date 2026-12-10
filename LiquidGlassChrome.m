@@ -3,9 +3,26 @@
 #import "InfinitokLog.h"
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <mach/mach.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <string.h>
+
+// Swift passes the class context in x20 for both routines.
+typedef bool __attribute__((swiftcall)) GlassPredicate(void *context __attribute__((swift_context)));
+
+static GlassPredicate *originalGlassGate;
+static GlassPredicate *glassEligibilityCheck;
+
+static bool __attribute__((swiftcall)) GlassGateFromDataSlot(void *context __attribute__((swift_context))) {
+    bool native = originalGlassGate(context);
+    bool eligible = native || glassEligibilityCheck(context);
+    static dispatch_once_t logged;
+    dispatch_once(&logged, ^{
+        ITLog("glassbar", @"Swift data-slot gate evaluated: native=%d eligible=%d", native, eligible);
+    });
+    return eligible;
+}
 
 static BOOL glassEnabledAtLaunch;
 
@@ -54,7 +71,8 @@ static uint32_t GlassReadInstruction(const struct mach_header_64 *image, uintptr
 
 // Recognize an ARM64 linker thunk and read its rebased pointer slot.
 // An arbitrary function body is never executed as part of the lookup.
-static uintptr_t GlassReadVeneerTarget(const struct mach_header_64 *image, uintptr_t pc, NSInteger slide) {
+static uintptr_t GlassReadVeneerTarget(const struct mach_header_64 *image, uintptr_t pc,
+                                       NSInteger slide, uintptr_t *pointerSlot) {
     uint32_t first = GlassReadInstruction(image, pc, slide);
     if ((first & 0xfc000000) == 0x14000000) return GlassBranchTarget(pc, first);
     if ((first & 0x9f000000) != 0x90000000) return 0;
@@ -73,10 +91,11 @@ static uintptr_t GlassReadVeneerTarget(const struct mach_header_64 *image, uintp
         next = GlassReadInstruction(image, pc, slide);
     }
 
+    uintptr_t slot = 0;
     if ((next & 0xffc00000) == 0xf9400000) {
         unsigned branchRegister = next & 31;
         if (((next >> 5) & 31) != addressRegister || branchRegister < 8 || branchRegister > 17) return 0;
-        uintptr_t slot = address + ((next >> 10) & 0xfff) * sizeof(uintptr_t);
+        slot = address + ((next >> 10) & 0xfff) * sizeof(uintptr_t);
         if (slot % sizeof(uintptr_t) || !GlassImageContains(image, slot, sizeof(uintptr_t), VM_PROT_READ)) return 0;
         uintptr_t target = *(const uintptr_t *)(slot + slide);
         if (!target) return 0;
@@ -86,7 +105,9 @@ static uintptr_t GlassReadVeneerTarget(const struct mach_header_64 *image, uintp
     }
 
     uint32_t branch = 0xd61f0000 | addressRegister << 5;
-    return next == branch ? address : 0;
+    if (next != branch) return 0;
+    if (pointerSlot) *pointerSlot = slot;
+    return address;
 }
 
 static uintptr_t GlassResolveCall(const struct mach_header_64 *image, uintptr_t address,
@@ -94,7 +115,7 @@ static uintptr_t GlassResolveCall(const struct mach_header_64 *image, uintptr_t 
     for (NSUInteger hop = 0; hop < 4; hop++) {
         if (address == verifiedEntry) return address;
         if (!GlassReadInstruction(image, address, slide)) return 0;
-        uintptr_t target = GlassReadVeneerTarget(image, address, slide);
+        uintptr_t target = GlassReadVeneerTarget(image, address, slide, NULL);
         if (!target) return address;
         if (target == address) return 0;
         address = target;
@@ -154,33 +175,54 @@ static void GlassLogProviderCandidates(NSArray<NSNumber *> *gateCalls, NSArray<N
           GlassCallSymbols(gateCalls, slide), GlassCallSymbols(experimentCalls, slide), GlassCallSymbols(shared.array, slide));
 }
 
-static void GlassApplyEligibleExperimentOverride(const struct mach_header_64 *image, NSInteger slide) {
-    const uintptr_t eligibilityBranch = 0x1eea9db4;
-    const uintptr_t eligibleResult = 0x1eea9dd8;
-    // Stock TBZ branches over the eligible result to the separate false return.
-    if (GlassReadInstruction(image, eligibilityBranch, slide) != 0x36000160 ||
-        GlassReadInstruction(image, eligibleResult, slide) != 0x12000280 ||
-        GlassReadInstruction(image, eligibleResult + 4, slide) != 0x14000002 ||
-        GlassReadInstruction(image, eligibleResult + 8, slide) != 0x52800000) {
-        ITLog("glassbar", @"Swift gate result and eligibility instructions did not match build 481032");
-        return;
+static BOOL GlassRedirectDataSlot(uintptr_t slot, uintptr_t original, uintptr_t replacement) {
+    const vm_map_t task = mach_task_self();
+    vm_address_t regionStart = slot;
+    vm_size_t regionSize = 0;
+    vm_region_basic_info_data_64_t region = {0};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t status = vm_region_64(task, &regionStart, &regionSize, VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&region, &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(task, object);
+    if (status != KERN_SUCCESS || count < VM_REGION_BASIC_INFO_COUNT_64 ||
+        regionStart > slot || regionSize < sizeof(uintptr_t) ||
+        slot - regionStart > regionSize - sizeof(uintptr_t) ||
+        !(region.protection & VM_PROT_READ) || (region.protection & VM_PROT_EXECUTE)) {
+        ITError("glassbar", @"Swift pointer slot did not resolve to readable, non-executable memory");
+        return NO;
     }
 
-    // Use the loader's code-patch API rather than modifying page protections ourselves.
-    typedef void (*GlassMemoryPatch)(void *, const void *, size_t);
-    GlassMemoryPatch patchMemory = (GlassMemoryPatch)dlsym(RTLD_DEFAULT, "MSHookMemory");
-    if (!patchMemory) {
-        ITError("glassbar", @"MSHookMemory unavailable; keeping the native Swift gate");
-        return;
+    if (!(region.max_protection & VM_PROT_WRITE)) {
+        ITLog("glassbar", @"Swift pointer slot is read-only on this loader; keeping native Liquid Glass behavior");
+        return NO;
     }
 
-    const uint32_t enabledResult = 0x52800020; // mov w0, #1
-    patchMemory((void *)(eligibleResult + slide), &enabledResult, sizeof(enabledResult));
-    if (GlassReadInstruction(image, eligibleResult, slide) == enabledResult) {
-        ITLog("glassbar", @"Installed eligible-only Swift result patch on MusicallyCore 481032");
-    } else {
-        ITError("glassbar", @"MSHookMemory did not write the eligible Swift result");
+    vm_address_t page = slot - slot % vm_page_size;
+    BOOL needsWrite = !(region.protection & VM_PROT_WRITE);
+    if (needsWrite) {
+        status = vm_protect(task, page, vm_page_size, FALSE, region.protection | VM_PROT_WRITE);
+        if (status != KERN_SUCCESS) {
+            ITError("glassbar", @"Could not make the Swift data pointer writable: %d", status);
+            return NO;
+        }
     }
+
+    uintptr_t *pointer = (uintptr_t *)slot;
+    BOOL changed = __atomic_compare_exchange_n(pointer, &original, replacement, false,
+                                               __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    if (needsWrite) {
+        status = vm_protect(task, page, vm_page_size, FALSE, region.protection);
+        if (status != KERN_SUCCESS) {
+            if (changed) __atomic_compare_exchange_n(pointer, &replacement, original, false,
+                                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            vm_protect(task, page, vm_page_size, FALSE, region.protection);
+            ITError("glassbar", @"Could not restore the Swift data page protection: %d", status);
+            return NO;
+        }
+    }
+    if (!changed) ITError("glassbar", @"Swift data pointer changed before the override could be installed");
+    return changed;
 }
 
 static void GlassInstallVerifiedSwiftGate(void) {
@@ -250,7 +292,19 @@ static void GlassInstallVerifiedSwiftGate(void) {
     if (!GlassValidatePrecheck(image, gateCalls, precheck, slide)) return;
 
     if (!glassEnabledAtLaunch || !objc_getClass("UIGlassEffect")) return;
-    GlassApplyEligibleExperimentOverride(image, slide);
+    const uintptr_t gateThunk = 0x1f020e34;
+    uintptr_t verifiedSlot = 0;
+    if (GlassReadVeneerTarget(image, gateThunk, slide, &verifiedSlot) != nativeGate ||
+        verifiedSlot != gateSlot || GlassImageContains(image, gateSlot, sizeof(uintptr_t), VM_PROT_EXECUTE)) {
+        ITError("glassbar", @"Swift gate thunk did not use the verified non-executable data pointer");
+        return;
+    }
+
+    originalGlassGate = (GlassPredicate *)(nativeGate + slide);
+    glassEligibilityCheck = (GlassPredicate *)(precheck + slide);
+    if (GlassRedirectDataSlot(gateSlot + slide, nativeGate + slide, (uintptr_t)GlassGateFromDataSlot)) {
+        ITLog("glassbar", @"Installed Swift data-slot gate on MusicallyCore 481032");
+    }
 }
 
 static char GlassLastStyleKey;
