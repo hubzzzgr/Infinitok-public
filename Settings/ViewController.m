@@ -1555,7 +1555,6 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
 - (void)saveIntegerSetting:(NSNumber *)value offline:(BOOL)offline {
     if (offline) {
         [BHIManager setOfflineVideoDownloadTarget:value];
-        InfinitokApplyOfflineVideoTarget();
     } else {
         [BHIManager setLiquidGlassTabBarLaunchOption:value];
     }

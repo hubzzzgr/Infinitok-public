@@ -117,7 +117,7 @@ static NSString *InfinitokFormattedFakeCount(NSString *userDefaultsKey) {
 
 static UIViewController *InfinitokTopVC(UIViewController *vc);
 static BOOL InfinitokGlassDiagnosticsEnabled(void);
-static void InfinitokInstallGlassConfigHooks(void);
+static void InfinitokInstallGlassHooks(void);
 
 static UIWindow *sInfinitokAlertWindow = nil;
 static void showConfirmationWithCancel(void (^okHandler)(void), void (^cancelHandler)(void)) {
@@ -636,9 +636,9 @@ static void InfinitokAddStoryViewCountLabel(UIViewController *controller) {
 
 %hook AppDelegate
 - (_Bool)application:(UIApplication *)application didFinishLaunchingWithOptions:(id)arg2 {
-    InfinitokInstallGlassConfigHooks();
+    InfinitokInstallGlassHooks();
+    InfinitokInstallOfflineVideoCountHook();
     %orig;
-    InfinitokApplyOfflineVideoTarget();
     if (![[NSUserDefaults standardUserDefaults] objectForKey:@"InfinitokFirstRun"]) {
         [[NSUserDefaults standardUserDefaults] setValue:@"InfinitokFirstRun" forKey:@"InfinitokFirstRun"];
         [[NSUserDefaults standardUserDefaults] setBool:true forKey:@"hide_ads"];
@@ -5230,43 +5230,33 @@ static BOOL InfinitokGlassDiagnosticsEnabled(void) {
         NSNumber *override = enabled ? (launchOption ? [BHIManager liquidGlassTabBarLaunchOption] : @YES) : nil; \
         BOOL force = override && override.longLongValue >= (MIN_VALUE) && override.longLongValue <= (MAX_VALUE); \
         TYPE result = force ? [override ACCESSOR] : ((TYPE (*)(id, SEL))original)(receiver, selector); \
-        if (InfinitokGlassDiagnosticsEnabled() && InfinitokFirstTime([@"glass-config|" stringByAppendingString:name])) { \
-            ITLog("glassbar", @"+%@ returned %@ (%@) at system uptime %.3f s", name, @(result), \
+        if (InfinitokGlassDiagnosticsEnabled() && InfinitokFirstTime([NSString stringWithFormat:@"glass-config|%@|%@", className, name])) { \
+            ITLog("glassbar", @"%@[%@ %@] returned %@ (%@) at system uptime %.3f s", prefix, className, name, @(result), \
                   force ? @"override" : @"TikTok", NSProcessInfo.processInfo.systemUptime); \
         } \
         return result; \
     }; \
-    class_replaceMethod(meta, selector, imp_implementationWithBlock(block), method_getTypeEncoding(method)); \
+    class_replaceMethod(target, selector, imp_implementationWithBlock(block), method_getTypeEncoding(method)); \
 } while (0)
 
-static void InfinitokInstallGlassConfigHooks(void) {
-    static BOOL installed;
-    if (installed) return;
-
-    Class config = objc_getClass("TTKTabBarLiquidGlassConfig");
-    if (!config) {
-        if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"TTKTabBarLiquidGlassConfig unavailable");
-        return;
+static BOOL InfinitokInstallGlassGetters(NSString *className, BOOL classMethods, NSArray<NSString *> *getters) {
+    Class cls = NSClassFromString(className);
+    if (!cls) {
+        if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"%@ unavailable", className);
+        return NO;
     }
-    installed = YES;
-    Class meta = object_getClass(config);
-    NSArray<NSString *> *getters = @[
-        @"liquidGlassABEnabled",
-        @"isLiquidGlassTabBarAllowed",
-        @"nonFullScreenLiquidGlassEnabled",
-        @"scrollScaleEnabled",
-        @"pillFirstDeferredTabSwitchEnabled",
-        @"liquidGlassTabBarLaunchOpt"
-    ];
+
+    Class target = classMethods ? object_getClass(cls) : cls;
+    NSString *prefix = classMethods ? @"+" : @"-";
     for (NSString *name in getters) {
         SEL selector = NSSelectorFromString(name);
-        Method method = class_getClassMethod(config, selector);
+        Method method = class_getInstanceMethod(target, selector);
         if (!method || method_getNumberOfArguments(method) != 2) {
-            if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"+%@ unavailable", name);
+            if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"%@[%@ %@] unavailable", prefix, className, name);
             continue;
         }
 
-        BOOL launchOption = [name isEqualToString:@"liquidGlassTabBarLaunchOpt"];
+        BOOL launchOption = classMethods && [name isEqualToString:@"liquidGlassTabBarLaunchOpt"];
         char returnType[8] = {0};
         method_getReturnType(method, returnType, sizeof(returnType));
         IMP original = method_getImplementation(method);
@@ -5287,15 +5277,38 @@ static void InfinitokInstallGlassConfigHooks(void) {
         } else if (launchOption && returnType[0] == 'Q') {
             INFINITOK_GLASS_GETTER(unsigned long long, unsignedLongLongValue, 0, LLONG_MAX);
         } else {
-            if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"+%@ unsupported return type %s", name, returnType);
+            if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"%@[%@ %@] unsupported return type %s", prefix, className, name, returnType);
             continue;
         }
 
-        if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"Installed +%@ (%s)", name, returnType);
+        if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"Installed %@[%@ %@] (%s)", prefix, className, name, returnType);
     }
+    return YES;
 }
 
 #undef INFINITOK_GLASS_GETTER
+
+static void InfinitokInstallGlassHooks(void) {
+    static BOOL configInstalled;
+    static BOOL tabBarInstalled;
+    if (!configInstalled) {
+        configInstalled = InfinitokInstallGlassGetters(@"TTKTabBarLiquidGlassConfig", YES, @[
+            @"liquidGlassABEnabled",
+            @"isLiquidGlassTabBarAllowed",
+            @"nonFullScreenLiquidGlassEnabled",
+            @"scrollScaleEnabled",
+            @"pillFirstDeferredTabSwitchEnabled",
+            @"liquidGlassTabBarLaunchOpt"
+        ]);
+    }
+    if (!tabBarInstalled) {
+        tabBarInstalled = InfinitokInstallGlassGetters(@"TTKTabBar", NO, @[
+            @"isLiquidGlassTabBarChromeEnabled",
+            @"supportsLiquidGlassFullBarBackground",
+            @"liquidGlassFullBarBackgroundEnabled"
+        ]);
+    }
+}
 
 static void InfinitokInstallABExperiments(void) {
 
@@ -6395,7 +6408,8 @@ static void InfinitokInstallPortFeatures(void) {
 }
 
 %ctor {
-    InfinitokInstallGlassConfigHooks();
+    InfinitokInstallGlassHooks();
+    InfinitokInstallOfflineVideoCountHook();
     jailbreakPaths = @[
         @"/Applications/Cydia.app", @"/Applications/blackra1n.app",
         @"/Applications/FakeCarrier.app", @"/Applications/Icy.app",

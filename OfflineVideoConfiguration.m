@@ -1,158 +1,75 @@
 #import "OfflineVideoConfiguration.h"
 #import "BHIManager.h"
 #import "InfinitokLog.h"
+#import <objc/message.h>
 #import <objc/runtime.h>
-#import <string.h>
 
-static NSString * const OfflineSnapshotKey = @"offline_video_native_configuration";
-static BOOL offlineTargetVerified;
+static NSNumber *(^offlineCountReadback)(void);
 
-static NSMethodSignature *OfflineMethodSignature(Class cls, SEL selector, NSUInteger arguments) {
-    Method method = cls ? class_getClassMethod(cls, selector) : NULL;
-    if (!method || method_getNumberOfArguments(method) != arguments + 2) return nil;
-    return [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
-}
+void InfinitokInstallOfflineVideoCountHook(void) {
+    if (offlineCountReadback) return;
 
-static BOOL OfflineIsCountType(const char *type) {
-    return type && type[0] && !type[1] && strchr("iIlLqQ", type[0]);
-}
-
-static BOOL OfflineIsBoolType(const char *type) {
-    return type && (*type == 'B' || *type == 'c') && !type[1];
-}
-
-static NSInvocation *OfflineInvocation(Class cls, SEL selector, NSMethodSignature *signature) {
-    NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
-    invocation.target = cls;
-    invocation.selector = selector;
-    return invocation;
-}
-
-static NSNumber *OfflineReadCount(Class cls, NSMethodSignature *signature) {
-    NSInvocation *invocation = OfflineInvocation(cls, @selector(shouldDownloadCount), signature);
-    [invocation invoke];
-    uint64_t value = 0;
-    [invocation getReturnValue:&value];
-    if (value > NSIntegerMax) return nil;
-    if (signature.methodReturnLength == 4 &&
-        strchr("il", signature.methodReturnType[0]) && value > INT32_MAX) {
-        return nil;
-    }
-    return @(value);
-}
-
-static BOOL OfflineCanSetCount(NSMethodSignature *signature, NSUInteger count) {
-    const char *type = [signature getArgumentTypeAtIndex:2];
-    NSUInteger size = 0;
-    NSGetSizeAndAlignment(type, &size, NULL);
-    if (size == 4) return count <= (strchr("il", type[0]) ? INT32_MAX : UINT32_MAX);
-    return count <= NSIntegerMax;
-}
-
-static void OfflineWriteCount(Class cls, NSMethodSignature *signature, NSUInteger count) {
-    // Supported iOS targets are little-endian. NSInvocation copies the argument's exact width.
-    uint64_t argument = count;
-    NSInvocation *invocation = OfflineInvocation(cls, @selector(setShouldDownloadCount:), signature);
-    [invocation setArgument:&argument atIndex:2];
-    [invocation invoke];
-}
-
-static void OfflineWriteAutoAdjust(Class cls, NSMethodSignature *signature, BOOL enabled) {
-    char argument = enabled ? 1 : 0;
-    NSInvocation *invocation = OfflineInvocation(cls, @selector(setAutoAdjustDownloadCountEnabled:), signature);
-    [invocation setArgument:&argument atIndex:2];
-    [invocation invoke];
-}
-
-NSNumber *InfinitokEffectiveOfflineVideoCount(void) {
-    if (!offlineTargetVerified) return nil;
-    Class config = NSClassFromString(@"AWEOfflineVideoConfigUtils");
-    NSMethodSignature *getter = OfflineMethodSignature(config, @selector(shouldDownloadCount), 0);
-    if (!OfflineIsCountType(getter.methodReturnType)) return nil;
-    @try {
-        return OfflineReadCount(config, getter);
-    } @catch (__unused NSException *exception) {
-        return nil;
-    }
-}
-
-void InfinitokApplyOfflineVideoTarget(void) {
-    offlineTargetVerified = NO;
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSNumber *requested = [BHIManager offlineVideoDownloadTarget];
-    NSDictionary *previous = [defaults dictionaryForKey:OfflineSnapshotKey];
-    if (!requested && !previous) return;
-
-    Class config = NSClassFromString(@"AWEOfflineVideoConfigUtils");
-    NSMethodSignature *countGetter = OfflineMethodSignature(config, @selector(shouldDownloadCount), 0);
-    NSMethodSignature *countSetter = OfflineMethodSignature(config, @selector(setShouldDownloadCount:), 1);
-    NSMethodSignature *autoSetter = OfflineMethodSignature(config, @selector(setAutoAdjustDownloadCountEnabled:), 1);
-    SEL autoSelector = NSSelectorFromString(@"autoAdjustDownloadCountEnabled");
-    NSMethodSignature *autoGetter = OfflineMethodSignature(config, autoSelector, 0);
-    if (!OfflineIsBoolType(autoGetter.methodReturnType)) {
-        autoSelector = NSSelectorFromString(@"isAutoAdjustDownloadCountEnabled");
-        autoGetter = OfflineMethodSignature(config, autoSelector, 0);
-    }
-    if (!OfflineIsCountType(countGetter.methodReturnType) || !countSetter ||
-        !OfflineIsCountType([countSetter getArgumentTypeAtIndex:2]) || countSetter.methodReturnType[0] != 'v' ||
-        !OfflineIsBoolType(autoGetter.methodReturnType) || !autoSetter ||
-        !OfflineIsBoolType([autoSetter getArgumentTypeAtIndex:2]) || autoSetter.methodReturnType[0] != 'v') {
-        ITDebug("offline", @"AWEOfflineVideoConfigUtils count or auto-adjust methods unavailable");
+    Class config = objc_getClass("AWEOfflineVideoConfigUtils");
+    SEL selector = @selector(shouldDownloadCount);
+    Method method = config ? class_getClassMethod(config, selector) : NULL;
+    if (!method || method_getNumberOfArguments(method) != 2) {
+        ITDebug("offline", @"+[AWEOfflineVideoConfigUtils shouldDownloadCount] unavailable");
         return;
     }
 
+    IMP original = method_getImplementation(method);
+    char returnType[8] = {0};
+    method_getReturnType(method, returnType, sizeof(returnType));
+    NSObject *logLock = [NSObject new];
+    __block NSNumber *lastRequest;
+    __block NSNumber *lastEffective;
+
+    // Match TikTok's integer return type exactly. Keep zero and negative native sentinel values.
+#define INFINITOK_OFFLINE_COUNT(TYPE) do { \
+    TYPE (^hook)(id) = ^TYPE(id receiver) { \
+        TYPE nativeCount = ((TYPE (*)(id, SEL))original)(receiver, selector); \
+        NSNumber *requested = [BHIManager offlineVideoDownloadTarget]; \
+        if (!requested) return nativeCount; \
+        TYPE effective = nativeCount > 0 ? (TYPE)MIN(requested.unsignedLongLongValue, (uint64_t)nativeCount) : nativeCount; \
+        NSNumber *reported = @(effective); \
+        @synchronized (logLock) { \
+            if (![requested isEqual:lastRequest] || ![reported isEqual:lastEffective]) { \
+                lastRequest = requested; \
+                lastEffective = reported; \
+                ITLog("offline", @"+shouldDownloadCount requested=%@ native=%@ effective=%@", requested, @(nativeCount), reported); \
+            } \
+        } \
+        return effective; \
+    }; \
+    class_replaceMethod(object_getClass(config), selector, imp_implementationWithBlock(hook), method_getTypeEncoding(method)); \
+    offlineCountReadback = ^NSNumber *{ \
+        return @(((TYPE (*)(id, SEL))objc_msgSend)(config, selector)); \
+    }; \
+} while (0)
+
+    switch (returnType[0]) {
+        case 'i': INFINITOK_OFFLINE_COUNT(int); break;
+        case 'I': INFINITOK_OFFLINE_COUNT(unsigned int); break;
+        case 'l': INFINITOK_OFFLINE_COUNT(long); break;
+        case 'L': INFINITOK_OFFLINE_COUNT(unsigned long); break;
+        case 'q': INFINITOK_OFFLINE_COUNT(long long); break;
+        case 'Q': INFINITOK_OFFLINE_COUNT(unsigned long long); break;
+        default:
+            ITDebug("offline", @"+shouldDownloadCount unsupported return type %s", returnType);
+            break;
+    }
+
+#undef INFINITOK_OFFLINE_COUNT
+}
+
+NSNumber *InfinitokEffectiveOfflineVideoCount(void) {
+    InfinitokInstallOfflineVideoCountHook();
+    if (!offlineCountReadback) return nil;
+
     @try {
-        NSInvocation *autoInvocation = OfflineInvocation(config, autoSelector, autoGetter);
-        [autoInvocation invoke];
-        char autoAdjust = 0;
-        [autoInvocation getReturnValue:&autoAdjust];
-        NSNumber *current = OfflineReadCount(config, countGetter);
-
-        if (previous) {
-            NSNumber *original = previous[@"originalCount"];
-            NSNumber *written = previous[@"writtenCount"];
-            NSNumber *readback = previous[@"readbackCount"];
-            // Preserve native changes made after our last readback.
-            if (original && ([current isEqual:written] || [current isEqual:readback]) &&
-                ![current isEqual:original] && OfflineCanSetCount(countSetter, original.unsignedIntegerValue)) {
-                OfflineWriteCount(config, countSetter, original.unsignedIntegerValue);
-                current = OfflineReadCount(config, countGetter);
-            }
-            if (autoAdjust && ![previous[@"originalAutoAdjust"] boolValue]) {
-                OfflineWriteAutoAdjust(config, autoSetter, NO);
-                autoAdjust = 0;
-                current = OfflineReadCount(config, countGetter);
-            }
-            [defaults removeObjectForKey:OfflineSnapshotKey];
-        }
-        if (!requested || !current) return;
-
-        // Re-read the app's storage-aware quantity after enabling its native adjustment.
-        if (!autoAdjust) {
-            [defaults setObject:@{@"originalCount": current, @"writtenCount": current, @"originalAutoAdjust": @NO}
-                          forKey:OfflineSnapshotKey];
-        }
-        OfflineWriteAutoAdjust(config, autoSetter, YES);
-        NSNumber *limit = OfflineReadCount(config, countGetter);
-        if (!limit) return;
-        NSUInteger candidate = MIN(requested.unsignedIntegerValue, MIN(current.unsignedIntegerValue, limit.unsignedIntegerValue));
-        if (candidate == 0 || !OfflineCanSetCount(countSetter, candidate)) {
-            offlineTargetVerified = YES;
-            return;
-        }
-
-        [defaults setObject:@{@"originalCount": current, @"writtenCount": @(candidate), @"originalAutoAdjust": @(autoAdjust != 0)}
-                      forKey:OfflineSnapshotKey];
-        OfflineWriteCount(config, countSetter, candidate);
-        NSNumber *effective = OfflineReadCount(config, countGetter);
-        if (effective) {
-            [defaults setObject:@{@"originalCount": current, @"writtenCount": @(candidate),
-                                  @"readbackCount": effective, @"originalAutoAdjust": @(autoAdjust != 0)}
-                          forKey:OfflineSnapshotKey];
-            offlineTargetVerified = YES;
-        }
-        ITDebug("offline", @"Requested %@, submitted %lu, TikTok returned %@", requested, (unsigned long)candidate, effective);
-    } @catch (NSException *exception) {
-        ITError("offline", @"AWEOfflineVideoConfigUtils failed: %@", exception.name);
+        NSNumber *value = offlineCountReadback();
+        return [value compare:@0] == NSOrderedAscending ? nil : value;
+    } @catch (__unused NSException *exception) {
+        return nil;
     }
 }
