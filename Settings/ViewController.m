@@ -10,6 +10,7 @@
 #import "GhostModeViewController.h"
 #import "BHIManager.h"
 #import "OfflineVideoConfiguration.h"
+#import "LiquidGlassChrome.h"
 #import <stdint.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -1637,6 +1638,9 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setBool:sender.isOn forKey:key];
     [defaults synchronize];
+    if ([key isEqualToString:@"enable_liquid_glass_tab_bar"]) {
+        [NSNotificationCenter.defaultCenter postNotificationName:InfinitokLiquidGlassPreferenceDidChange object:nil];
+    }
 }
 
 - (void)textFieldDidEndEditing:(UITextField *)textField {

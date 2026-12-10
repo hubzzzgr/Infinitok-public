@@ -7,6 +7,7 @@
 #import <string.h>
 #import <limits.h>
 #import "OfflineVideoConfiguration.h"
+#import "LiquidGlassChrome.h"
 
 NSArray *jailbreakPaths;
 
@@ -5226,7 +5227,7 @@ static BOOL InfinitokGlassDiagnosticsEnabled(void) {
 
 #define INFINITOK_GLASS_GETTER(TYPE, ACCESSOR, MIN_VALUE, MAX_VALUE) do { \
     TYPE (^block)(id) = ^TYPE(id receiver) { \
-        BOOL enabled = [BHIManager enableLiquidGlassTabBar]; \
+        BOOL enabled = [BHIManager enableLiquidGlassTabBar] && !(backgroundGetter && InfinitokIsSettingLiquidGlassBackground(receiver)); \
         NSNumber *override = enabled ? (launchOption ? [BHIManager liquidGlassTabBarLaunchOption] : @YES) : nil; \
         BOOL force = override && override.longLongValue >= (MIN_VALUE) && override.longLongValue <= (MAX_VALUE); \
         TYPE result = force ? [override ACCESSOR] : ((TYPE (*)(id, SEL))original)(receiver, selector); \
@@ -5257,6 +5258,7 @@ static BOOL InfinitokInstallGlassGetters(NSString *className, BOOL classMethods,
         }
 
         BOOL launchOption = classMethods && [name isEqualToString:@"liquidGlassTabBarLaunchOpt"];
+        BOOL backgroundGetter = !classMethods && [name isEqualToString:@"liquidGlassFullBarBackgroundEnabled"];
         char returnType[8] = {0};
         method_getReturnType(method, returnType, sizeof(returnType));
         IMP original = method_getImplementation(method);
@@ -5308,6 +5310,7 @@ static void InfinitokInstallGlassHooks(void) {
             @"liquidGlassFullBarBackgroundEnabled"
         ]);
     }
+    InfinitokInstallLiquidGlassChromeLifecycle();
 }
 
 static void InfinitokInstallABExperiments(void) {
