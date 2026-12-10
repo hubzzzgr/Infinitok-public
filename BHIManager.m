@@ -350,20 +350,6 @@ static NSUserDefaults *GhostDefaults(void) {
 + (BOOL)enableLiquidGlassTabBar {
     return [NSUserDefaults.standardUserDefaults boolForKey:@"enable_liquid_glass_tab_bar"];
 }
-+ (NSNumber *)liquidGlassTabBarLaunchOption {
-    id option = [NSUserDefaults.standardUserDefaults objectForKey:@"liquid_glass_tab_bar_launch_option"];
-    return [option isKindOfClass:[NSNumber class]] ? option : nil;
-}
-+ (void)setLiquidGlassTabBarLaunchOption:(NSNumber *)option {
-    [NSUserDefaults.standardUserDefaults setObject:option forKey:@"liquid_glass_tab_bar_launch_option"];
-}
-+ (NSNumber *)offlineVideoDownloadTarget {
-    id target = [NSUserDefaults.standardUserDefaults objectForKey:@"offline_video_download_target"];
-    return [target isKindOfClass:[NSNumber class]] && [target integerValue] > 0 ? target : nil;
-}
-+ (void)setOfflineVideoDownloadTarget:(NSNumber *)target {
-    [NSUserDefaults.standardUserDefaults setObject:target forKey:@"offline_video_download_target"];
-}
 + (BOOL)hideFeedTabs {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"hide_feed_tabs"];
 }

@@ -1,4 +1,4 @@
-#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
-void InfinitokInstallOfflineVideoCountHook(void);
-NSNumber *InfinitokEffectiveOfflineVideoCount(void);
+void InfinitokInstallOfflineVideoDiagnostics(void);
+BOOL InfinitokOpenOfflineVideoPicker(UIViewController *presenter);

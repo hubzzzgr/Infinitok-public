@@ -1,274 +1,253 @@
 #import "LiquidGlassChrome.h"
 #import "BHIManager.h"
 #import "InfinitokLog.h"
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
-#import <stdlib.h>
+#import <substrate.h>
 #import <string.h>
 
-NSString * const InfinitokLiquidGlassPreferenceDidChange = @"InfinitokLiquidGlassPreferenceDidChange";
+typedef bool (__attribute__((swiftcall)) *GlassPredicate)(void);
 
-@interface InfinitokGlassChromeState : NSObject
-@property(nonatomic, strong) NSNumber *originalBackground;
-@property(nonatomic, weak) UIWindow *window;
-@property(nonatomic) UIUserInterfaceStyle lastStyle;
-@property(nonatomic) NSUInteger attempts;
-@property(nonatomic) BOOL laidOut;
-@property(nonatomic) BOOL loggedDetachedLayout;
-@property(nonatomic) BOOL pending;
-@property(nonatomic) BOOL updating;
-@property(nonatomic) BOOL settingBackground;
-@property(nonatomic) BOOL applied;
-@end
+static GlassPredicate originalGlassAllowed;
+static GlassPredicate nativeGlassEligibility;
+static BOOL glassEnabledAtLaunch;
 
-@implementation InfinitokGlassChromeState
-@end
-
-static char GlassChromeStateKey;
-static NSHashTable<UIView *> *glassTabBars;
-
-BOOL InfinitokIsSettingLiquidGlassBackground(id bar) {
-    InfinitokGlassChromeState *state = objc_getAssociatedObject(bar, &GlassChromeStateKey);
-    return state.settingBackground;
+static BOOL GlassLogEnabled(void) {
+    return glassEnabledAtLaunch || InfinitokDebugLoggingEnabled();
 }
 
-static Ivar GlassBackingIvar(Class cls, const char *property, const char *underscored) {
-    objc_property_t declaration = class_getProperty(cls, property);
-    char *name = declaration ? property_copyAttributeValue(declaration, "V") : NULL;
-    Ivar ivar = name ? class_getInstanceVariable(cls, name) : NULL;
-    free(name);
-    return ivar ?: class_getInstanceVariable(cls, property) ?: class_getInstanceVariable(cls, underscored);
-}
+static bool __attribute__((swiftcall)) GlassAllowed(void) {
+    if (!originalGlassAllowed) return false;
+    bool native = originalGlassAllowed();
+    if (!glassEnabledAtLaunch || native) return native;
 
-static NSNumber *GlassBackgroundValue(UIView *bar) {
-    Ivar ivar = GlassBackingIvar(bar.class, "liquidGlassFullBarBackgroundEnabled", "_liquidGlassFullBarBackgroundEnabled");
-    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
-    if (!type || (*type != 'B' && *type != 'c') || type[1]) return nil;
-
-    ptrdiff_t offset = ivar_getOffset(ivar);
-    if (offset < 0 || (size_t)offset >= class_getInstanceSize(bar.class)) return nil;
-    unsigned char value = 0;
-    memcpy(&value, (const char *)(__bridge const void *)bar + offset, sizeof(value));
-    return @(value != 0);
-}
-
-static NSString *GlassChromeLayerType(UIView *bar) {
-    Ivar ivar = GlassBackingIvar(bar.class, "liquidGlassChromeLayer", "_liquidGlassChromeLayer");
-    const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
-    if (!type || *type != '@') return @"unavailable";
-
-    id layer = object_getIvar(bar, ivar);
-    return layer ? NSStringFromClass(object_getClass(layer)) : @"nil";
-}
-
-static UIUserInterfaceStyle GlassInterfaceStyle(UIView *bar) {
-    UIUserInterfaceStyle style = bar.traitCollection.userInterfaceStyle;
-    return style == UIUserInterfaceStyleUnspecified ? bar.window.traitCollection.userInterfaceStyle : style;
-}
-
-static BOOL GlassDiagnosticsEnabled(void) {
-    return [BHIManager enableLiquidGlassTabBar] || InfinitokDebugLoggingEnabled();
-}
-
-static void GlassLogState(UIView *bar, NSString *phase) {
-    ITLog("glassbar", @"%@ %@: attached=%d style=%ld bounds=%@ background ivar=%@ chrome layer=%@ uptime=%.3f s",
-          NSStringFromClass(bar.class), phase, bar.window != nil, (long)GlassInterfaceStyle(bar),
-          NSStringFromCGRect(bar.bounds), GlassBackgroundValue(bar) ?: @"unavailable",
-          GlassChromeLayerType(bar), NSProcessInfo.processInfo.systemUptime);
-}
-
-static NSMethodSignature *GlassVoidMethod(Class cls, SEL selector, NSUInteger explicitArguments) {
-    Method method = class_getInstanceMethod(cls, selector);
-    if (!method || method_getNumberOfArguments(method) != explicitArguments + 2) return nil;
-    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
-    return signature.methodReturnType[0] == 'v' ? signature : nil;
-}
-
-static NSInvocation *GlassInvocation(UIView *bar, SEL selector, const char *supportedTypes) {
-    NSMethodSignature *signature = GlassVoidMethod(bar.class, selector, 1);
-    const char *argumentType = [signature getArgumentTypeAtIndex:2];
-    if (!argumentType || !argumentType[0] || argumentType[1] || !strchr(supportedTypes, argumentType[0])) {
-        ITLog("glassbar", @"-%@ unavailable or incompatible (argument %s)", NSStringFromSelector(selector), argumentType ?: "missing");
-        return nil;
-    }
-
-    NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
-    invocation.target = bar;
-    invocation.selector = selector;
-    return invocation;
-}
-
-static void GlassSetBackground(UIView *bar, InfinitokGlassChromeState *state, BOOL enabled) {
-    SEL selector = NSSelectorFromString(@"setLiquidGlassFullBarBackgroundEnabled:");
-    NSInvocation *invocation = GlassInvocation(bar, selector, "Bc");
-    if (!invocation) return;
-
-    unsigned char argument = enabled ? 1 : 0;
-    state.settingBackground = YES;
-    @try {
-        [invocation setArgument:&argument atIndex:2];
-        [invocation invoke];
-    } @finally {
-        state.settingBackground = NO;
-    }
-    GlassLogState(bar, enabled ? @"after background setter YES" : @"after background setter NO");
-}
-
-static void GlassUpdateChrome(UIView *bar, UIUserInterfaceStyle style) {
-    SEL selector = NSSelectorFromString(@"updateLiquidGlassChromeWithInterfaceStyle:");
-    NSInvocation *invocation = GlassInvocation(bar, selector, "iIlLqQ");
-    if (!invocation) return;
-
-    // NSInvocation copies the ABI width, and supported ARM64 targets are little-endian.
-    uint64_t argument = (uint64_t)style;
-    [invocation setArgument:&argument atIndex:2];
-    [invocation invoke];
-    GlassLogState(bar, @"after native chrome update");
-}
-
-static void GlassScheduleUpdate(UIView *bar, InfinitokGlassChromeState *state) {
-    BOOL enabled = [BHIManager enableLiquidGlassTabBar];
-    if (state.pending || state.updating || !state.laidOut || !bar.window || (!enabled && !state.applied)) return;
-
-    UIUserInterfaceStyle style = GlassInterfaceStyle(bar);
-    if (style != UIUserInterfaceStyleLight && style != UIUserInterfaceStyleDark) return;
-    if (style != state.lastStyle) {
-        state.lastStyle = style;
-        state.attempts = 0;
-    }
-    if (enabled && state.attempts >= 2) return;
-
-    state.pending = YES;
-    __weak UIView *weakBar = bar;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        state.pending = NO;
-        UIView *view = weakBar;
-        if (!view || !view.window || !state.laidOut || state.window != view.window) return;
-        UIUserInterfaceStyle actualStyle = GlassInterfaceStyle(view);
-        if (actualStyle != UIUserInterfaceStyleLight && actualStyle != UIUserInterfaceStyleDark) return;
-
-        BOOL apply = [BHIManager enableLiquidGlassTabBar];
-        if (!apply && !state.applied) return;
-        if (state.lastStyle != actualStyle) {
-            state.lastStyle = actualStyle;
-            state.attempts = 0;
-        }
-        state.updating = YES;
-        @try {
-            NSNumber *background = GlassBackgroundValue(view);
-            if (!apply) {
-                if (state.originalBackground && ![background isEqual:state.originalBackground]) {
-                    GlassSetBackground(view, state, state.originalBackground.boolValue);
-                }
-                GlassUpdateChrome(view, actualStyle);
-                state.originalBackground = nil;
-                state.applied = NO;
-                state.attempts = 0;
-                return;
-            }
-
-            state.attempts++;
-            state.applied = YES;
-            if (background && !background.boolValue) {
-                if (!state.originalBackground) state.originalBackground = background;
-                GlassSetBackground(view, state, YES);
-            } else if (!background) {
-                GlassLogState(view, @"background unreadable before sync");
-            }
-            GlassUpdateChrome(view, actualStyle);
-        } @catch (NSException *exception) {
-            ITError("glassbar", @"Chrome synchronization failed: %@", exception.name);
-        } @finally {
-            state.updating = NO;
-        }
-
-        NSNumber *background = GlassBackgroundValue(view);
-        if (state.attempts < 2 && ((background && !background.boolValue) || [GlassChromeLayerType(view) isEqualToString:@"nil"])) {
-            GlassScheduleUpdate(view, state);
-        } else {
-            state.attempts = 2;
-        }
+    // Keep the app's cached platform, window and form-factor eligibility checks.
+    bool eligible = nativeGlassEligibility();
+    static dispatch_once_t logged;
+    dispatch_once(&logged, ^{
+        ITLog("glassbar", @"Swift gate native experiment=%d platform/window eligible=%d", native, eligible);
     });
+    return eligible;
 }
 
-static InfinitokGlassChromeState *GlassState(UIView *bar) {
-    InfinitokGlassChromeState *state = objc_getAssociatedObject(bar, &GlassChromeStateKey);
-    if (!state) {
-        state = [InfinitokGlassChromeState new];
-        objc_setAssociatedObject(bar, &GlassChromeStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [glassTabBars addObject:bar];
+static BOOL GlassMatchIMP(Class cls, SEL selector, BOOL classMethod, NSInteger slide, uintptr_t address) {
+    Method method = classMethod ? class_getClassMethod(cls, selector) : class_getInstanceMethod(cls, selector);
+    return method && (uintptr_t)method_getImplementation(method) == address + slide;
+}
+
+static BOOL GlassImageContains(const struct mach_header_64 *image, uintptr_t address, size_t size, vm_prot_t access) {
+    if (image->magic != MH_MAGIC_64 || image->cputype != CPU_TYPE_ARM64) return NO;
+    const uint8_t *cursor = (const uint8_t *)(image + 1);
+    const uint8_t *end = cursor + image->sizeofcmds;
+    for (uint32_t i = 0; i < image->ncmds; i++) {
+        if ((size_t)(end - cursor) < sizeof(struct load_command)) return NO;
+        const struct load_command *command = (const struct load_command *)cursor;
+        if (command->cmdsize < sizeof(*command) || command->cmdsize > (size_t)(end - cursor)) return NO;
+        if (command->cmd == LC_SEGMENT_64 && command->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+            if ((segment->initprot & access) == access && address >= segment->vmaddr &&
+                size <= segment->vmsize && address - segment->vmaddr <= segment->vmsize - size) {
+                return YES;
+            }
+        }
+        cursor += command->cmdsize;
     }
-    if (state.window != bar.window) {
-        state.window = bar.window;
-        state.laidOut = NO;
-        state.attempts = 0;
+    return NO;
+}
+
+static NSArray<NSNumber *> *GlassDirectCalls(uintptr_t start, uintptr_t end, NSInteger slide) {
+    NSMutableArray<NSNumber *> *calls = [NSMutableArray array];
+    for (uintptr_t address = start; address < end; address += sizeof(uint32_t)) {
+        uint32_t instruction = *(const uint32_t *)(address + slide);
+        if ((instruction & 0xfc000000) != 0x94000000) continue;
+        int64_t displacement = instruction & 0x03ffffff;
+        if (displacement & 0x02000000) displacement -= 0x04000000;
+        [calls addObject:@(address + displacement * 4)];
     }
-    return state;
+    return calls;
+}
+
+static NSArray<NSString *> *GlassCallSymbols(NSArray<NSNumber *> *calls, NSInteger slide) {
+    NSMutableArray<NSString *> *symbols = [NSMutableArray array];
+    for (NSNumber *address in calls) {
+        Dl_info info = {0};
+        dladdr((const void *)(address.unsignedLongLongValue + slide), &info);
+        [symbols addObject:[NSString stringWithFormat:@"0x%llx %s", address.unsignedLongLongValue,
+                            info.dli_sname ?: "(no symbol)"]];
+    }
+    return symbols;
+}
+
+static void GlassLogProviderCandidates(NSArray<NSNumber *> *gateCalls, NSArray<NSNumber *> *experimentCalls, NSInteger slide) {
+    NSMutableOrderedSet<NSNumber *> *shared = [NSMutableOrderedSet orderedSetWithArray:gateCalls];
+    [shared intersectOrderedSet:[NSOrderedSet orderedSetWithArray:experimentCalls]];
+    ITLog("glassbar", @"Experiment ttk_tabbar_liquid_glass_enabled: native gate calls=%@ AB calls=%@ shared provider candidates=%@",
+          GlassCallSymbols(gateCalls, slide), GlassCallSymbols(experimentCalls, slide), GlassCallSymbols(shared.array, slide));
+}
+
+static void GlassInstallVerifiedSwiftGate(void) {
+    static BOOL examined;
+    if (examined || !GlassLogEnabled()) return;
+
+    NSBundle *bundle = NSBundle.mainBundle;
+    if (![bundle.bundleIdentifier isEqualToString:@"com.zhiliaoapp.musically"] ||
+        ![[bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] isEqual:@"48.1.0"] ||
+        ![[bundle objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"481032"]) {
+        examined = YES;
+        ITLog("glassbar", @"Swift gate metadata verified for TikTok 48.1.0 (481032). Running %@ (%@) with native eligibility.",
+              [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
+              [bundle objectForInfoDictionaryKey:@"CFBundleVersion"]);
+        return;
+    }
+
+    Class config = objc_getClass("TTKTabBarLiquidGlassConfig");
+    Class bar = objc_getClass("TTKTabBar");
+    Class manager = objc_getClass("TTKTabBarManager");
+    if (!config || !bar || !manager) return;
+
+    examined = YES;
+    SEL allowed = NSSelectorFromString(@"isLiquidGlassTabBarAllowed");
+    Method anchor = class_getClassMethod(config, allowed);
+    if (!anchor) return;
+    IMP anchorIMP = method_getImplementation(anchor);
+    Dl_info info = {0};
+    if (!dladdr((const void *)anchorIMP, &info) || !info.dli_fname ||
+        ![[@(info.dli_fname) lastPathComponent] isEqualToString:@"MusicallyCore"]) {
+        ITLog("glassbar", @"Could not locate MusicallyCore through the allowed selector");
+        return;
+    }
+
+    const struct mach_header_64 *image = (const struct mach_header_64 *)info.dli_fbase;
+    NSInteger slide = 0;
+    BOOL foundImage = NO;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        if ((const void *)_dyld_get_image_header(i) == info.dli_fbase) {
+            slide = _dyld_get_image_vmaddr_slide(i);
+            foundImage = YES;
+            break;
+        }
+    }
+
+    const uintptr_t nativeGate = 0x1eea9da4;
+    const uintptr_t precheck = 0x1eea9dec;
+    const uintptr_t gateSlot = 0x37bacda0;
+    const uintptr_t keyReadStart = 0xf4721b0;
+    const uintptr_t keyReadEnd = 0xf472294;
+    if (!foundImage ||
+        !GlassMatchIMP(config, allowed, YES, slide, 0x1eec65d0) ||
+        !GlassMatchIMP(config, NSSelectorFromString(@"liquidGlassABEnabled"), YES, slide, 0xf472188) ||
+        !GlassMatchIMP(bar, @selector(initWithFrame:), NO, slide, 0x1f020e14) ||
+        !GlassMatchIMP(manager, NSSelectorFromString(@"innerViewWithConfig:"), NO, slide, 0x1f0b6d68) ||
+        !GlassImageContains(image, nativeGate, precheck - nativeGate + sizeof(uint32_t), VM_PROT_READ | VM_PROT_EXECUTE) ||
+        !GlassImageContains(image, keyReadStart, keyReadEnd - keyReadStart, VM_PROT_READ | VM_PROT_EXECUTE) ||
+        !GlassImageContains(image, gateSlot, sizeof(uintptr_t), VM_PROT_READ) ||
+        *(const uintptr_t *)(gateSlot + slide) != nativeGate + slide) {
+        ITLog("glassbar", @"MusicallyCore did not match the verified Swift gate anchors or rebased slot");
+        return;
+    }
+
+    NSArray<NSNumber *> *gateCalls = GlassDirectCalls(nativeGate, precheck, slide);
+    NSArray<NSNumber *> *experimentCalls = GlassDirectCalls(keyReadStart, keyReadEnd, slide);
+    GlassLogProviderCandidates(gateCalls, experimentCalls, slide);
+    if (![gateCalls containsObject:@(precheck)]) {
+        ITLog("glassbar", @"Swift gate precheck call at 0x%lx was not verified", (unsigned long)precheck);
+        return;
+    }
+
+    if (!glassEnabledAtLaunch || !objc_getClass("UIGlassEffect")) return;
+    nativeGlassEligibility = (GlassPredicate)(precheck + slide);
+    MSHookFunction((void *)(nativeGate + slide), (void *)GlassAllowed, (void **)&originalGlassAllowed);
+    if (originalGlassAllowed) {
+        ITLog("glassbar", @"Installed Swift gate on MusicallyCore 481032 with native eligibility");
+    } else {
+        ITError("glassbar", @"Substrate did not supply an original Swift gate");
+    }
+}
+
+static char GlassLastStyleKey;
+static char GlassLastWindowKey;
+static char GlassPendingChromeLoggedKey;
+
+static BOOL GlassContainsEffect(UIView *view, Class effectClass, NSUInteger depth) {
+    if ([view isKindOfClass:[UIVisualEffectView class]] &&
+        [((UIVisualEffectView *)view).effect isKindOfClass:effectClass]) return YES;
+    if (depth == 0) return NO;
+    for (UIView *child in view.subviews) {
+        if (GlassContainsEffect(child, effectClass, depth - 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL GlassBarHasNativeChrome(UIView *bar) {
+    SEL selector = NSSelectorFromString(@"isLiquidGlassTabBarChromeEnabled");
+    Method method = class_getInstanceMethod(bar.class, selector);
+    char type[8] = {0};
+    if (!method || method_getNumberOfArguments(method) != 2) return NO;
+    method_getReturnType(method, type, sizeof(type));
+    return type[0] == 'B' && !type[1] && ((BOOL (*)(id, SEL))objc_msgSend)(bar, selector);
+}
+
+static void GlassRefreshNativeChrome(UIView *bar) {
+    if (!glassEnabledAtLaunch || !bar.window || CGRectIsEmpty(bar.bounds)) return;
+    Class effectClass = objc_getClass("UIGlassEffect");
+    if (!effectClass) return;
+    UIUserInterfaceStyle style = bar.traitCollection.userInterfaceStyle;
+    if (style == UIUserInterfaceStyleUnspecified) style = bar.window.traitCollection.userInterfaceStyle;
+    if (style == UIUserInterfaceStyleUnspecified) return;
+
+    NSNumber *lastStyle = objc_getAssociatedObject(bar, &GlassLastStyleKey);
+    NSValue *lastWindow = objc_getAssociatedObject(bar, &GlassLastWindowKey);
+    if (lastStyle && lastStyle.integerValue == style && lastWindow.nonretainedObjectValue == bar.window) return;
+    if (!GlassBarHasNativeChrome(bar)) return;
+    if (!GlassContainsEffect(bar, effectClass, 6)) {
+        if (!objc_getAssociatedObject(bar, &GlassPendingChromeLoggedKey)) {
+            objc_setAssociatedObject(bar, &GlassPendingChromeLoggedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            ITLog("glassbar", @"Native gate allowed chrome, waiting for a glass effect view after layout");
+        }
+        return;
+    }
+
+    SEL update = NSSelectorFromString(@"updateLiquidGlassChromeWithInterfaceStyle:");
+    Method method = class_getInstanceMethod(bar.class, update);
+    char result[8] = {0}, argument[8] = {0};
+    if (!method || method_getNumberOfArguments(method) != 3) return;
+    method_getReturnType(method, result, sizeof(result));
+    method_getArgumentType(method, 2, argument, sizeof(argument));
+    if (strcmp(result, "v") || strcmp(argument, "q")) return;
+
+    objc_setAssociatedObject(bar, &GlassLastStyleKey, @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(bar, &GlassLastWindowKey, [NSValue valueWithNonretainedObject:bar.window], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ((void (*)(id, SEL, long long))objc_msgSend)(bar, update, (long long)style);
+    ITLog("glassbar", @"Refreshed native chrome after layout style=%ld bounds=%@ subviews=%lu",
+          (long)style, NSStringFromCGRect(bar.bounds), (unsigned long)bar.subviews.count);
 }
 
 void InfinitokInstallLiquidGlassChromeLifecycle(void) {
+    static dispatch_once_t launchPreference;
+    dispatch_once(&launchPreference, ^{ glassEnabledAtLaunch = [BHIManager enableLiquidGlassTabBar]; });
+    GlassInstallVerifiedSwiftGate();
+
     static BOOL installed;
-    if (installed) return;
+    if (installed || !GlassLogEnabled()) return;
+    Class bar = objc_getClass("TTKTabBar");
+    SEL selector = @selector(layoutSubviews);
+    Method method = bar ? class_getInstanceMethod(bar, selector) : NULL;
+    if (!method || method_getNumberOfArguments(method) != 2) return;
+    char type[8] = {0};
+    method_getReturnType(method, type, sizeof(type));
+    if (strcmp(type, "v")) return;
 
-    Class cls = objc_getClass("TTKTabBar");
-    if (!cls || ![cls isSubclassOfClass:[UIView class]]) return;
-
-    SEL layout = @selector(layoutSubviews);
-    if (!GlassVoidMethod(cls, layout, 0)) {
-        if (GlassDiagnosticsEnabled()) ITLog("glassbar", @"TTKTabBar layoutSubviews unavailable or incompatible");
-        return;
-    }
-    installed = YES;
-    glassTabBars = [NSHashTable weakObjectsHashTable];
-    Method method = class_getInstanceMethod(cls, layout);
     IMP original = method_getImplementation(method);
-    class_replaceMethod(cls, layout, imp_implementationWithBlock(^(UIView *bar) {
-        ((void (*)(id, SEL))original)(bar, layout);
+    class_replaceMethod(bar, selector, imp_implementationWithBlock(^(UIView *view) {
+        ((void (*)(id, SEL))original)(view, selector);
         if (!NSThread.isMainThread) return;
-        InfinitokGlassChromeState *state = GlassState(bar);
-        BOOL ready = bar.window != nil && !CGRectIsEmpty(bar.bounds);
-        if (GlassDiagnosticsEnabled()) {
-            if (ready && !state.laidOut) GlassLogState(bar, @"first attached layout");
-            if (!bar.window && !state.loggedDetachedLayout) {
-                state.loggedDetachedLayout = YES;
-                GlassLogState(bar, @"layout before window attachment");
-            }
+        if (!view.window) {
+            objc_setAssociatedObject(view, &GlassLastStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
         }
-        state.laidOut = ready;
-        GlassScheduleUpdate(bar, state);
+        GlassRefreshNativeChrome(view);
     }), method_getTypeEncoding(method));
-
-    SEL moved = @selector(didMoveToWindow);
-    if (GlassVoidMethod(cls, moved, 0)) {
-        Method method = class_getInstanceMethod(cls, moved);
-        IMP original = method_getImplementation(method);
-        class_replaceMethod(cls, moved, imp_implementationWithBlock(^(UIView *bar) {
-            ((void (*)(id, SEL))original)(bar, moved);
-            if (!NSThread.isMainThread) return;
-            GlassState(bar);
-            if (GlassDiagnosticsEnabled()) GlassLogState(bar, @"after native didMoveToWindow");
-        }), method_getTypeEncoding(method));
-    }
-
-    SEL traits = @selector(traitCollectionDidChange:);
-    NSMethodSignature *traitMethod = GlassVoidMethod(cls, traits, 1);
-    const char *traitType = [traitMethod getArgumentTypeAtIndex:2];
-    if (traitType && traitType[0] == '@') {
-        Method method = class_getInstanceMethod(cls, traits);
-        IMP original = method_getImplementation(method);
-        class_replaceMethod(cls, traits, imp_implementationWithBlock(^(UIView *bar, UITraitCollection *previous) {
-            ((void (*)(id, SEL, id))original)(bar, traits, previous);
-            if (NSThread.isMainThread) GlassScheduleUpdate(bar, GlassState(bar));
-        }), method_getTypeEncoding(method));
-    }
-
-    [NSNotificationCenter.defaultCenter addObserverForName:InfinitokLiquidGlassPreferenceDidChange
-                                                    object:nil
-                                                     queue:NSOperationQueue.mainQueue
-                                                usingBlock:^(NSNotification *notification) {
-        for (UIView *bar in glassTabBars.allObjects) {
-            InfinitokGlassChromeState *state = GlassState(bar);
-            state.attempts = 0;
-            GlassScheduleUpdate(bar, state);
-        }
-    }];
+    installed = YES;
 }

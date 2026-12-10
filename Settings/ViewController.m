@@ -10,8 +10,6 @@
 #import "GhostModeViewController.h"
 #import "BHIManager.h"
 #import "OfflineVideoConfiguration.h"
-#import "LiquidGlassChrome.h"
-#import <stdint.h>
 #import <QuartzCore/QuartzCore.h>
 
 typedef NS_ENUM(NSInteger, InfinitokSettingsRowType) {
@@ -31,8 +29,7 @@ typedef NS_ENUM(NSInteger, InfinitokSettingsRowType) {
     InfinitokSettingsRowTypeGhostModeNav,
     InfinitokSettingsRowTypeHideUIButtonMode,
     InfinitokSettingsRowTypeAction,
-    InfinitokSettingsRowTypeLiquidGlassLaunchOption,
-    InfinitokSettingsRowTypeOfflineVideoTarget,
+    InfinitokSettingsRowTypeOfflineVideoPicker,
     InfinitokSettingsRowTypeOpenFLEX,
 };
 
@@ -422,13 +419,6 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
             row.defaultsKey = @"enable_liquid_glass_tab_bar";
             row.titleKey = @"settings.liquid_glass_tab_bar.title";
             row.detailKey = @"settings.liquid_glass_tab_bar.detail";
-            [rows addObject:row];
-        }
-        {
-            InfinitokSettingsRow *row = [InfinitokSettingsRow new];
-            row.type = InfinitokSettingsRowTypeLiquidGlassLaunchOption;
-            row.titleKey = @"settings.glass_launch_option.title";
-            row.detailKey = @"settings.glass_launch_option.detail";
             [rows addObject:row];
         }
         {
@@ -935,9 +925,9 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
         InfinitokSettingsSection *section = [InfinitokSettingsSection new];
         section.titleKey = @"section.offline_videos";
         InfinitokSettingsRow *row = [InfinitokSettingsRow new];
-        row.type = InfinitokSettingsRowTypeOfflineVideoTarget;
-        row.titleKey = @"settings.offline_video_target.title";
-        row.detailKey = @"settings.offline_video_target.detail";
+        row.type = InfinitokSettingsRowTypeOfflineVideoPicker;
+        row.titleKey = @"settings.offline_video_picker.title";
+        row.detailKey = @"settings.offline_video_picker.detail";
         section.rows = @[row];
         [sections addObject:section];
     }
@@ -1185,14 +1175,11 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
     InfinitokSettingsRow *row = [self rowAtIndexPath:indexPath];
 
     switch (row.type) {
-        case InfinitokSettingsRowTypeLiquidGlassLaunchOption:
-        case InfinitokSettingsRowTypeOfflineVideoTarget: {
+        case InfinitokSettingsRowTypeOfflineVideoPicker: {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
             cell.textLabel.text = IKLocalize(row.titleKey);
+            cell.detailTextLabel.text = IKLocalize(row.detailKey);
             cell.detailTextLabel.numberOfLines = 0;
-            cell.detailTextLabel.text = row.type == InfinitokSettingsRowTypeOfflineVideoTarget
-                ? [self offlineVideoTargetStatus]
-                : ([BHIManager liquidGlassTabBarLaunchOption].stringValue ?: IKLocalize(@"settings.use_tiktok_default"));
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
@@ -1342,9 +1329,14 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
     InfinitokSettingsRow *row = [self rowAtIndexPath:indexPath];
 
     switch (row.type) {
-        case InfinitokSettingsRowTypeLiquidGlassLaunchOption:
-        case InfinitokSettingsRowTypeOfflineVideoTarget:
-            [self editIntegerSetting:row];
+        case InfinitokSettingsRowTypeOfflineVideoPicker:
+            if (!InfinitokOpenOfflineVideoPicker(self)) {
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:IKLocalize(@"settings.offline_video_picker.unavailable")
+                                                                               message:nil
+                                                                        preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:IKLocalize(@"common.ok") style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:alert animated:YES completion:nil];
+            }
             break;
         case InfinitokSettingsRowTypeOpenFLEX: {
             Class<InfinitokFLEXManager> flex = InfinitokFLEXManagerClass();
@@ -1505,63 +1497,6 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
     }
 }
 
-- (NSString *)offlineVideoTargetStatus {
-    NSNumber *requested = [BHIManager offlineVideoDownloadTarget];
-    if (!requested) return IKLocalize(@"settings.use_tiktok_default");
-
-    NSNumber *effective = InfinitokEffectiveOfflineVideoCount();
-    if (!effective) {
-        return [NSString stringWithFormat:IKLocalize(@"settings.offline_video_target.unavailable"), requested];
-    }
-    if ([effective isEqualToNumber:requested]) {
-        return [NSString stringWithFormat:IKLocalize(@"settings.offline_video_target.accepted"), effective];
-    }
-    return [NSString stringWithFormat:IKLocalize(@"settings.offline_video_target.adjusted"), requested, effective];
-}
-
-- (void)editIntegerSetting:(InfinitokSettingsRow *)row {
-    BOOL offline = row.type == InfinitokSettingsRowTypeOfflineVideoTarget;
-    NSNumber *current = offline ? [BHIManager offlineVideoDownloadTarget] : [BHIManager liquidGlassTabBarLaunchOption];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:IKLocalize(row.titleKey)
-                                                                   message:IKLocalize(row.detailKey)
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-        field.text = current.stringValue;
-        field.keyboardType = offline ? UIKeyboardTypeNumberPad : UIKeyboardTypeNumbersAndPunctuation;
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:IKLocalize(@"common.cancel") style:UIAlertActionStyleCancel handler:nil]];
-    if (current) {
-        [alert addAction:[UIAlertAction actionWithTitle:IKLocalize(@"settings.use_tiktok_default") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self saveIntegerSetting:nil offline:offline];
-        }]];
-    }
-    __weak UIAlertController *weakAlert = alert;
-    [alert addAction:[UIAlertAction actionWithTitle:IKLocalize(@"common.save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *input = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
-        NSScanner *scanner = [NSScanner scannerWithString:input];
-        long long value = 0;
-        long long minimum = offline ? 1 : INT32_MIN;
-        if ([scanner scanLongLong:&value] && scanner.isAtEnd && value >= minimum && value <= INT32_MAX) {
-            [self saveIntegerSetting:@(value) offline:offline];
-        } else {
-            NSString *key = offline ? @"settings.offline_video_target.invalid" : @"settings.glass_launch_option.invalid";
-            UIAlertController *error = [UIAlertController alertControllerWithTitle:IKLocalize(key) message:nil preferredStyle:UIAlertControllerStyleAlert];
-            [error addAction:[UIAlertAction actionWithTitle:IKLocalize(@"common.ok") style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:error animated:YES completion:nil];
-        }
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)saveIntegerSetting:(NSNumber *)value offline:(BOOL)offline {
-    if (offline) {
-        [BHIManager setOfflineVideoDownloadTarget:value];
-    } else {
-        [BHIManager setLiquidGlassTabBarLaunchOption:value];
-    }
-    [self.staticTable reloadData];
-}
-
 - (NSString *)hideUIButtonModeDisplayName {
     NSString *mode = [[NSUserDefaults standardUserDefaults] stringForKey:@"hide_ui_button_mode"];
     if ([mode isEqualToString:@"all"]) {
@@ -1638,9 +1573,6 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setBool:sender.isOn forKey:key];
     [defaults synchronize];
-    if ([key isEqualToString:@"enable_liquid_glass_tab_bar"]) {
-        [NSNotificationCenter.defaultCenter postNotificationName:InfinitokLiquidGlassPreferenceDidChange object:nil];
-    }
 }
 
 - (void)textFieldDidEndEditing:(UITextField *)textField {

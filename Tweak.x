@@ -118,7 +118,6 @@ static NSString *InfinitokFormattedFakeCount(NSString *userDefaultsKey) {
 
 static UIViewController *InfinitokTopVC(UIViewController *vc);
 static BOOL InfinitokGlassDiagnosticsEnabled(void);
-static void InfinitokInstallGlassHooks(void);
 
 static UIWindow *sInfinitokAlertWindow = nil;
 static void showConfirmationWithCancel(void (^okHandler)(void), void (^cancelHandler)(void)) {
@@ -637,8 +636,8 @@ static void InfinitokAddStoryViewCountLabel(UIViewController *controller) {
 
 %hook AppDelegate
 - (_Bool)application:(UIApplication *)application didFinishLaunchingWithOptions:(id)arg2 {
-    InfinitokInstallGlassHooks();
-    InfinitokInstallOfflineVideoCountHook();
+    InfinitokInstallLiquidGlassChromeLifecycle();
+    InfinitokInstallOfflineVideoDiagnostics();
     %orig;
     if (![[NSUserDefaults standardUserDefaults] objectForKey:@"InfinitokFirstRun"]) {
         [[NSUserDefaults standardUserDefaults] setValue:@"InfinitokFirstRun" forKey:@"InfinitokFirstRun"];
@@ -5225,94 +5224,6 @@ static BOOL InfinitokGlassDiagnosticsEnabled(void) {
     return [BHIManager enableLiquidGlassTabBar] || InfinitokDebugLoggingEnabled();
 }
 
-#define INFINITOK_GLASS_GETTER(TYPE, ACCESSOR, MIN_VALUE, MAX_VALUE) do { \
-    TYPE (^block)(id) = ^TYPE(id receiver) { \
-        BOOL enabled = [BHIManager enableLiquidGlassTabBar] && !(backgroundGetter && InfinitokIsSettingLiquidGlassBackground(receiver)); \
-        NSNumber *override = enabled ? (launchOption ? [BHIManager liquidGlassTabBarLaunchOption] : @YES) : nil; \
-        BOOL force = override && override.longLongValue >= (MIN_VALUE) && override.longLongValue <= (MAX_VALUE); \
-        TYPE result = force ? [override ACCESSOR] : ((TYPE (*)(id, SEL))original)(receiver, selector); \
-        if (InfinitokGlassDiagnosticsEnabled() && InfinitokFirstTime([NSString stringWithFormat:@"glass-config|%@|%@", className, name])) { \
-            ITLog("glassbar", @"%@[%@ %@] returned %@ (%@) at system uptime %.3f s", prefix, className, name, @(result), \
-                  force ? @"override" : @"TikTok", NSProcessInfo.processInfo.systemUptime); \
-        } \
-        return result; \
-    }; \
-    class_replaceMethod(target, selector, imp_implementationWithBlock(block), method_getTypeEncoding(method)); \
-} while (0)
-
-static BOOL InfinitokInstallGlassGetters(NSString *className, BOOL classMethods, NSArray<NSString *> *getters) {
-    Class cls = NSClassFromString(className);
-    if (!cls) {
-        if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"%@ unavailable", className);
-        return NO;
-    }
-
-    Class target = classMethods ? object_getClass(cls) : cls;
-    NSString *prefix = classMethods ? @"+" : @"-";
-    for (NSString *name in getters) {
-        SEL selector = NSSelectorFromString(name);
-        Method method = class_getInstanceMethod(target, selector);
-        if (!method || method_getNumberOfArguments(method) != 2) {
-            if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"%@[%@ %@] unavailable", prefix, className, name);
-            continue;
-        }
-
-        BOOL launchOption = classMethods && [name isEqualToString:@"liquidGlassTabBarLaunchOpt"];
-        BOOL backgroundGetter = !classMethods && [name isEqualToString:@"liquidGlassFullBarBackgroundEnabled"];
-        char returnType[8] = {0};
-        method_getReturnType(method, returnType, sizeof(returnType));
-        IMP original = method_getImplementation(method);
-        if (!launchOption && returnType[0] == 'B') {
-            INFINITOK_GLASS_GETTER(BOOL, boolValue, 0, 1);
-        } else if (!launchOption && returnType[0] == 'c') {
-            INFINITOK_GLASS_GETTER(signed char, charValue, 0, 1);
-        } else if (launchOption && returnType[0] == 'i') {
-            INFINITOK_GLASS_GETTER(int, intValue, INT_MIN, INT_MAX);
-        } else if (launchOption && returnType[0] == 'I') {
-            INFINITOK_GLASS_GETTER(unsigned int, unsignedIntValue, 0, UINT_MAX);
-        } else if (launchOption && returnType[0] == 'l') {
-            INFINITOK_GLASS_GETTER(long, longValue, LONG_MIN, LONG_MAX);
-        } else if (launchOption && returnType[0] == 'L') {
-            INFINITOK_GLASS_GETTER(unsigned long, unsignedLongValue, 0, LONG_MAX);
-        } else if (launchOption && returnType[0] == 'q') {
-            INFINITOK_GLASS_GETTER(long long, longLongValue, LLONG_MIN, LLONG_MAX);
-        } else if (launchOption && returnType[0] == 'Q') {
-            INFINITOK_GLASS_GETTER(unsigned long long, unsignedLongLongValue, 0, LLONG_MAX);
-        } else {
-            if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"%@[%@ %@] unsupported return type %s", prefix, className, name, returnType);
-            continue;
-        }
-
-        if (InfinitokGlassDiagnosticsEnabled()) ITLog("glassbar", @"Installed %@[%@ %@] (%s)", prefix, className, name, returnType);
-    }
-    return YES;
-}
-
-#undef INFINITOK_GLASS_GETTER
-
-static void InfinitokInstallGlassHooks(void) {
-    static BOOL configInstalled;
-    static BOOL tabBarInstalled;
-    if (!configInstalled) {
-        configInstalled = InfinitokInstallGlassGetters(@"TTKTabBarLiquidGlassConfig", YES, @[
-            @"liquidGlassABEnabled",
-            @"isLiquidGlassTabBarAllowed",
-            @"nonFullScreenLiquidGlassEnabled",
-            @"scrollScaleEnabled",
-            @"pillFirstDeferredTabSwitchEnabled",
-            @"liquidGlassTabBarLaunchOpt"
-        ]);
-    }
-    if (!tabBarInstalled) {
-        tabBarInstalled = InfinitokInstallGlassGetters(@"TTKTabBar", NO, @[
-            @"isLiquidGlassTabBarChromeEnabled",
-            @"supportsLiquidGlassFullBarBackground",
-            @"liquidGlassFullBarBackgroundEnabled"
-        ]);
-    }
-    InfinitokInstallLiquidGlassChromeLifecycle();
-}
-
 static void InfinitokInstallABExperiments(void) {
 
     InfinitokForceABClassMethod(@"tux_profile_icon_update", 1, ^BOOL{ return [BHIManager forceNewProfileUI]; });
@@ -6411,8 +6322,8 @@ static void InfinitokInstallPortFeatures(void) {
 }
 
 %ctor {
-    InfinitokInstallGlassHooks();
-    InfinitokInstallOfflineVideoCountHook();
+    InfinitokInstallLiquidGlassChromeLifecycle();
+    InfinitokInstallOfflineVideoDiagnostics();
     jailbreakPaths = @[
         @"/Applications/Cydia.app", @"/Applications/blackra1n.app",
         @"/Applications/FakeCarrier.app", @"/Applications/Icy.app",

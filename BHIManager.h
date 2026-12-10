@@ -95,10 +95,6 @@ typedef NS_ENUM(NSInteger, InfinitokGhostFeature) {
 + (BOOL)addGhostExcludedUserID:(NSString *)userID;
 + (void)removeGhostExcludedUserID:(NSString *)userID;
 + (BOOL)enableLiquidGlassTabBar;
-+ (NSNumber *)liquidGlassTabBarLaunchOption;
-+ (void)setLiquidGlassTabBarLaunchOption:(NSNumber *)option;
-+ (NSNumber *)offlineVideoDownloadTarget;
-+ (void)setOfflineVideoDownloadTarget:(NSNumber *)target;
 + (BOOL)hideFeedTabs;
 + (BOOL)hideTabSlotSecond;
 + (BOOL)hideTabSlotLast;
