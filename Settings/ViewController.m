@@ -7,6 +7,7 @@
 #import "InfinitokLog.h"
 #import "ContributorsViewController.h"
 #import "AppIconViewController.h"
+#import "GhostModeViewController.h"
 #import <QuartzCore/QuartzCore.h>
 
 typedef NS_ENUM(NSInteger, InfinitokSettingsRowType) {
@@ -23,6 +24,7 @@ typedef NS_ENUM(NSInteger, InfinitokSettingsRowType) {
     InfinitokSettingsRowTypeClearDebugLog,
     InfinitokSettingsRowTypeContributorsNav,
     InfinitokSettingsRowTypeAppIconNav,
+    InfinitokSettingsRowTypeGhostModeNav,
     InfinitokSettingsRowTypeHideUIButtonMode,
     InfinitokSettingsRowTypeAction,
 };
@@ -382,8 +384,7 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
         NSMutableArray<InfinitokSettingsRow *> *rows = [NSMutableArray array];
         {
             InfinitokSettingsRow *row = [InfinitokSettingsRow new];
-            row.type = InfinitokSettingsRowTypeSwitch;
-            row.defaultsKey = @"ghost_mode";
+            row.type = InfinitokSettingsRowTypeGhostModeNav;
             row.titleKey = @"extra.ghost_mode.title";
             row.detailKey = @"extra.ghost_mode.detail";
             [rows addObject:row];
@@ -394,6 +395,14 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
             row.defaultsKey = @"hide_feed_tabs";
             row.titleKey = @"extra.hide_feed_tabs.title";
             row.detailKey = @"extra.hide_feed_tabs.detail";
+            [rows addObject:row];
+        }
+        {
+            InfinitokSettingsRow *row = [InfinitokSettingsRow new];
+            row.type = InfinitokSettingsRowTypeSwitch;
+            row.defaultsKey = @"enable_liquid_glass_tab_bar";
+            row.titleKey = @"settings.liquid_glass_tab_bar.title";
+            row.detailKey = @"settings.liquid_glass_tab_bar.detail";
             [rows addObject:row];
         }
         {
@@ -1203,6 +1212,7 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
             return cell;
         }
 
+        case InfinitokSettingsRowTypeGhostModeNav:
         case InfinitokSettingsRowTypeAppIconNav: {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
             cell.textLabel.text = IKLocalize(row.titleKey);
@@ -1307,6 +1317,11 @@ static NSArray<InfinitokSettingsSection *> *InfinitokBuildSettingsSections(void)
             UIColor *storedColor = colorData ? [NSKeyedUnarchiver unarchivedObjectOfClass:[UIColor class] fromData:colorData error:nil] : nil;
             picker.selectedColor = storedColor ?: [UIColor systemPinkColor];
             [self presentViewController:picker animated:YES completion:nil];
+            break;
+        }
+        case InfinitokSettingsRowTypeGhostModeNav: {
+            GhostModeViewController *controller = [[GhostModeViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+            [self.navigationController pushViewController:controller animated:YES];
             break;
         }
         case InfinitokSettingsRowTypeAppIconNav: {

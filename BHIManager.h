@@ -1,6 +1,17 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
+typedef NS_ENUM(NSInteger, InfinitokGhostFeature) {
+    InfinitokGhostStoryViews,
+    InfinitokGhostProfileViews,
+    InfinitokGhostReadReceipts,
+    InfinitokGhostTyping,
+    InfinitokGhostOnlineStatus,
+    InfinitokGhostFriendsFeed,
+    InfinitokGhostRepostViews,
+    InfinitokGhostFeatureCount
+};
+
 @interface BHIManager: NSObject
 + (BOOL)hideAds;
 + (BOOL)downloadButton;
@@ -45,12 +56,8 @@
 + (BOOL)postStats;
 + (BOOL)translateComments;
 + (BOOL)hideAIVideos;
-+ (BOOL)watchStoriesAnonymously;
-+ (BOOL)visitProfilesPrivately;
-+ (BOOL)readChatsAnonymously;
 + (BOOL)storyDownload;
 + (BOOL)storyViewCount;
-+ (BOOL)hideTypingIndicator;
 + (BOOL)antiDeleteMessages;
 + (BOOL)dmDeleteConfirmation;
 + (BOOL)disablePhoneBindingPopup;
@@ -81,7 +88,13 @@
 + (BOOL)enableVoiceMessages;
 + (BOOL)removeAccountLimit;
 + (BOOL)profileBackgroundEnabled;
-+ (BOOL)ghostMode;
++ (BOOL)ghostFeatureEnabled:(InfinitokGhostFeature)feature;
++ (void)setGhostFeature:(InfinitokGhostFeature)feature enabled:(BOOL)enabled;
++ (NSArray<NSString *> *)ghostExcludedUserIDs;
++ (BOOL)isGhostUserExcluded:(NSString *)userID;
++ (BOOL)addGhostExcludedUserID:(NSString *)userID;
++ (void)removeGhostExcludedUserID:(NSString *)userID;
++ (BOOL)enableLiquidGlassTabBar;
 + (BOOL)hideFeedTabs;
 + (BOOL)hideTabSlotSecond;
 + (BOOL)hideTabSlotLast;

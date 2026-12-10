@@ -1,6 +1,35 @@
 #import "BHIManager.h"
 #import "TikTokHeaders.h"
 
+static NSString * const GhostExcludedUserIDsKey = @"ghost_excluded_user_ids";
+
+static NSString *GhostFeatureKey(InfinitokGhostFeature feature) {
+    static NSString * const keys[InfinitokGhostFeatureCount] = {
+        [InfinitokGhostStoryViews] = @"watch_stories_anonymously",
+        [InfinitokGhostProfileViews] = @"visit_profiles_privately",
+        [InfinitokGhostReadReceipts] = @"read_chats_anonymously",
+        [InfinitokGhostTyping] = @"hide_typing_indicator",
+        [InfinitokGhostOnlineStatus] = @"ghost_hide_online_status",
+        [InfinitokGhostFriendsFeed] = @"ghost_hide_friends_feed_views",
+        [InfinitokGhostRepostViews] = @"ghost_hide_repost_views"
+    };
+    return keys[feature];
+}
+
+static NSUserDefaults *GhostDefaults(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if ([defaults boolForKey:@"ghost_mode"]) {
+            for (InfinitokGhostFeature feature = 0; feature < InfinitokGhostFeatureCount; feature++) {
+                [defaults setBool:YES forKey:GhostFeatureKey(feature)];
+            }
+        }
+        [defaults removeObjectForKey:@"ghost_mode"];
+    });
+    return defaults;
+}
+
 @implementation BHIManager
 + (BOOL)hideAds {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"hide_ads"];
@@ -191,23 +220,11 @@
 + (BOOL)hideAIVideos {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"hide_ai_videos"];
 }
-+ (BOOL)watchStoriesAnonymously {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"ghost_mode"] || [[NSUserDefaults standardUserDefaults] boolForKey:@"watch_stories_anonymously"];
-}
-+ (BOOL)visitProfilesPrivately {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"ghost_mode"] || [[NSUserDefaults standardUserDefaults] boolForKey:@"visit_profiles_privately"];
-}
-+ (BOOL)readChatsAnonymously {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"ghost_mode"] || [[NSUserDefaults standardUserDefaults] boolForKey:@"read_chats_anonymously"];
-}
 + (BOOL)storyDownload {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"story_download"];
 }
 + (BOOL)storyViewCount {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"story_view_count"];
-}
-+ (BOOL)hideTypingIndicator {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"ghost_mode"] || [[NSUserDefaults standardUserDefaults] boolForKey:@"hide_typing_indicator"];
 }
 + (BOOL)antiDeleteMessages {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"anti_delete_messages"];
@@ -296,8 +313,42 @@
 + (BOOL)removeAccountLimit {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"remove_account_limit"];
 }
-+ (BOOL)ghostMode {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"ghost_mode"];
++ (BOOL)ghostFeatureEnabled:(InfinitokGhostFeature)feature {
+    return [GhostDefaults() boolForKey:GhostFeatureKey(feature)];
+}
++ (void)setGhostFeature:(InfinitokGhostFeature)feature enabled:(BOOL)enabled {
+    [GhostDefaults() setBool:enabled forKey:GhostFeatureKey(feature)];
+}
++ (NSArray<NSString *> *)ghostExcludedUserIDs {
+    return [NSUserDefaults.standardUserDefaults stringArrayForKey:GhostExcludedUserIDsKey] ?: @[];
+}
++ (BOOL)isGhostUserExcluded:(NSString *)userID {
+    return userID.length && [[self ghostExcludedUserIDs] containsObject:userID];
+}
++ (BOOL)addGhostExcludedUserID:(NSString *)userID {
+    NSString *identifier = [userID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSCharacterSet *nondigits = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet];
+    if (!identifier.length || identifier.length > 20 || [identifier hasPrefix:@"0"] ||
+        [identifier rangeOfCharacterFromSet:nondigits].location != NSNotFound) {
+        return NO;
+    }
+    @synchronized (self) {
+        NSArray *users = [self ghostExcludedUserIDs];
+        if (![users containsObject:identifier]) {
+            [NSUserDefaults.standardUserDefaults setObject:[users arrayByAddingObject:identifier] forKey:GhostExcludedUserIDsKey];
+        }
+    }
+    return YES;
+}
++ (void)removeGhostExcludedUserID:(NSString *)userID {
+    @synchronized (self) {
+        NSMutableArray *users = [[self ghostExcludedUserIDs] mutableCopy];
+        [users removeObject:userID];
+        [NSUserDefaults.standardUserDefaults setObject:users forKey:GhostExcludedUserIDsKey];
+    }
+}
++ (BOOL)enableLiquidGlassTabBar {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"enable_liquid_glass_tab_bar"];
 }
 + (BOOL)hideFeedTabs {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"hide_feed_tabs"];

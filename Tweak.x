@@ -1,5 +1,6 @@
 #import "TikTokHeaders.h"
 #import "InfinitokLog.h"
+#import "Localization.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
@@ -1191,6 +1192,20 @@ static BOOL InfinitokSaveAllowedForView(UIView *v) {
     [sheet addAction:[UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [[UIPasteboard generalPasteboard] setString:copyText];
     }]];
+
+    if ([BHIManager profileCopy]) {
+        Class profileClass = %c(TTKProfileOtherViewController);
+        UIViewController *controller = [self yy_viewController];
+        while (controller && ![controller isKindOfClass:profileClass]) {
+            controller = controller.parentViewController;
+        }
+        NSString *userID = [((TTKProfileOtherViewController *)controller).user userID];
+        if (userID.length) {
+            [sheet addAction:[UIAlertAction actionWithTitle:IKLocalize(@"ghost.copy_user_id") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                UIPasteboard.generalPasteboard.string = userID;
+            }]];
+        }
+    }
 
     if ([BHIManager translateComments]) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"Translate" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
@@ -3836,63 +3851,169 @@ static UIMenu *InfinitokPhotoDownloadMenu(AWEAwemeBaseViewController *rootVC, id
 }
 %end
 
-%hook TTKProfileViewsVisitor
-- (void)reportProfileView {
-    if ([BHIManager visitProfilesPrivately]) {
+static id InfinitokGhostField(id object, NSString *key) {
+    if ([object isKindOfClass:[NSDictionary class]]) return object[key];
+    if ([object isKindOfClass:[NSString class]] || [object isKindOfClass:[NSNumber class]]) return nil;
+    @try {
+        return [object valueForKey:key];
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static NSString *InfinitokGhostID(id value) {
+    if ([value isKindOfClass:[NSString class]]) return value;
+    if ([value isKindOfClass:[NSNumber class]]) return [value stringValue];
+    return nil;
+}
+
+static NSString *InfinitokGhostFirstID(id object, NSArray<NSString *> *keys) {
+    for (NSString *key in keys) {
+        NSString *identifier = InfinitokGhostID(InfinitokGhostField(object, key));
+        if (identifier.length) return identifier;
+    }
+    return nil;
+}
+
+static NSString *InfinitokGhostStoryAuthorID(id story) {
+    NSString *authorID = InfinitokGhostFirstID(story, @[@"authorID", @"authorId", @"authorUID", @"authorUid", @"userID", @"uid"]);
+    if (authorID.length) return authorID;
+    return InfinitokGhostFirstID(InfinitokGhostField(story, @"author"), @[@"userID", @"uid"]);
+}
+
+static NSString *InfinitokGhostProfileUserID(id visitor) {
+    NSString *userID = InfinitokGhostFirstID(visitor, @[@"targetUserID", @"targetUserId", @"viewedUserID", @"userID", @"uid"]);
+    if (userID.length) return userID;
+    for (NSString *key in @[@"targetUser", @"user", @"userModel", @"profileContext", @"context"]) {
+        userID = InfinitokGhostFirstID(InfinitokGhostField(visitor, key), @[@"targetUserID", @"userID", @"uid"]);
+        if (userID.length) return userID;
+    }
+    return nil;
+}
+
+static NSString *InfinitokGhostChatPeerID(id conversation, NSUInteger depth) {
+    if (!conversation || depth == 0) return nil;
+    NSString *peerID = InfinitokGhostFirstID(conversation, @[@"peerUserID", @"peerUserId", @"peerUID", @"peerUid", @"otherUserID", @"otherUserId", @"toUserID", @"toUid"]);
+    if (peerID.length) return peerID;
+
+    NSString *conversationID = InfinitokGhostID(conversation) ?: InfinitokGhostFirstID(conversation, @[@"conversationID", @"conversationId", @"conversationIdentifier", @"conversation_id"]);
+    NSArray<NSString *> *parts = [conversationID componentsSeparatedByString:@":"];
+    // TikTok IM uses 0:1:<participant>:<participant> for one-to-one chats.
+    if (parts.count == 4 && [parts[0] isEqualToString:@"0"] && [parts[1] isEqualToString:@"1"]) {
+        NSString *currentID = InfinitokGhostFirstID([%c(AWEUser) currentUser], @[@"userID", @"uid"]);
+        if ([parts[2] isEqualToString:currentID]) return parts[3];
+        if ([parts[3] isEqualToString:currentID]) return parts[2];
+    }
+    for (NSString *key in @[@"conversation", @"conversationModel", @"message", @"entry"]) {
+        peerID = InfinitokGhostChatPeerID(InfinitokGhostField(conversation, key), depth - 1);
+        if (peerID.length) return peerID;
+    }
+    return nil;
+}
+
+static BOOL InfinitokGhostHasExclusions(InfinitokGhostFeature feature) {
+    return [BHIManager ghostFeatureEnabled:feature] && [BHIManager ghostExcludedUserIDs].count > 0;
+}
+
+static NSString *InfinitokGhostScopeKey(InfinitokGhostFeature feature) {
+    return [NSString stringWithFormat:@"Infinitok.ghost.target.%ld", (long)feature];
+}
+
+static BOOL InfinitokGhostAllowsTarget(InfinitokGhostFeature feature, NSString *userID) {
+    // An explicitly identified recipient takes precedence over a surrounding call.
+    NSString *target = userID.length ? userID : NSThread.currentThread.threadDictionary[InfinitokGhostScopeKey(feature)];
+    return [BHIManager isGhostUserExcluded:target];
+}
+
+static void InfinitokGhostWithTarget(InfinitokGhostFeature feature, NSString *userID, void (^invoke)(void)) {
+    if (!userID.length) {
+        invoke();
         return;
     }
-    %orig;
+    NSMutableDictionary *context = NSThread.currentThread.threadDictionary;
+    NSString *key = InfinitokGhostScopeKey(feature);
+    NSString *previous = context[key];
+    context[key] = userID;
+    @try {
+        invoke();
+    } @finally {
+        context[key] = previous;
+    }
+}
+
+static void InfinitokGhostReport(InfinitokGhostFeature feature, NSString *userID, void (^invoke)(void)) {
+    if (![BHIManager ghostFeatureEnabled:feature]) {
+        invoke();
+    } else if (InfinitokGhostAllowsTarget(feature, userID)) {
+        InfinitokGhostWithTarget(feature, userID, invoke);
+    }
+}
+
+%hook TTKTabBarLiquidGlassConfig
++ (BOOL)liquidGlassABEnabled {
+    return [BHIManager enableLiquidGlassTabBar] ? YES : %orig;
+}
++ (BOOL)isLiquidGlassTabBarAllowed {
+    return [BHIManager enableLiquidGlassTabBar] ? YES : %orig;
+}
+%end
+
+%hook TTKProfileOtherViewController
+- (void)viewDidAppear:(BOOL)animated {
+    NSString *userID = InfinitokGhostHasExclusions(InfinitokGhostProfileViews)
+        ? InfinitokGhostProfileUserID(self) : nil;
+    InfinitokGhostWithTarget(InfinitokGhostProfileViews, userID, ^{ %orig; });
+}
+%end
+
+%hook TTKProfileViewsVisitor
+- (void)reportProfileView {
+    NSString *userID = InfinitokGhostHasExclusions(InfinitokGhostProfileViews)
+        ? InfinitokGhostProfileUserID(self) : nil;
+    InfinitokGhostReport(InfinitokGhostProfileViews, userID, ^{ %orig; });
 }
 %end
 
 %hook TTKStoryNetworkService
 + (void)reportStoryViewedWithStoryID:(NSString *)storyID uid:(NSString *)uid completion:(id)completion {
-    if ([BHIManager watchStoriesAnonymously]) {
-        return;
-    }
-    %orig;
+    InfinitokGhostReport(InfinitokGhostStoryViews, InfinitokGhostID(uid), ^{ %orig; });
 }
 + (void)reportStoryViewedWithStoryID:(NSString *)storyID uid:(NSString *)uid unlocked:(BOOL)unlocked completion:(id)completion {
-    if ([BHIManager watchStoriesAnonymously]) {
-        return;
-    }
-    %orig;
+    InfinitokGhostReport(InfinitokGhostStoryViews, InfinitokGhostID(uid), ^{ %orig; });
 }
 %end
 
 %hook TTKStoryMarkReadService
-- (void)markAsRead:(id)arg1 {
-    if ([BHIManager watchStoriesAnonymously]) {
-        return;
-    }
-    %orig;
+- (void)markAsRead:(id)story {
+    NSString *authorID = InfinitokGhostHasExclusions(InfinitokGhostStoryViews)
+        ? InfinitokGhostStoryAuthorID(story) : nil;
+    InfinitokGhostReport(InfinitokGhostStoryViews, authorID, ^{ %orig; });
 }
 %end
 
 %hook TIMMessageMarkAsReadOperator
-- (void)markAsRead:(id)arg1 {
-    if ([BHIManager readChatsAnonymously]) {
-        return;
-    }
-    %orig;
+- (void)markAsRead:(id)conversation {
+    NSString *peerID = InfinitokGhostHasExclusions(InfinitokGhostReadReceipts)
+        ? InfinitokGhostChatPeerID(conversation, 3) : nil;
+    InfinitokGhostReport(InfinitokGhostReadReceipts, peerID, ^{ %orig; });
 }
 %end
 
 %hook AWEIMMessageReadComponent
 - (void)p_markReadSyncToServerWithMessage:(id)message {
-    if ([BHIManager readChatsAnonymously]) {
-        return;
+    NSString *peerID = nil;
+    if (InfinitokGhostHasExclusions(InfinitokGhostReadReceipts)) {
+        peerID = InfinitokGhostChatPeerID(message, 3) ?: InfinitokGhostChatPeerID(self, 3);
     }
-    %orig;
+    InfinitokGhostReport(InfinitokGhostReadReceipts, peerID, ^{ %orig; });
 }
 %end
 
 %hook TIMInputStatusManager
 - (void)sendInputStatusWithConversationID:(id)conversationID inputStatus:(NSInteger)inputStatus {
-    if ([BHIManager hideTypingIndicator]) {
-        return;
-    }
-    %orig;
+    NSString *peerID = InfinitokGhostHasExclusions(InfinitokGhostTyping)
+        ? InfinitokGhostChatPeerID(conversationID, 3) : nil;
+    InfinitokGhostReport(InfinitokGhostTyping, peerID, ^{ %orig; });
 }
 %end
 
@@ -5764,97 +5885,213 @@ static void InfinitokInstallDeletedOverlay(void) {
     ITLog("anti-delete", @"deleted-message overlay hooked %d cell classes", n);
 }
 
-static BOOL InfinitokGhostBlocksURL(NSString *u) {
-    if (![u isKindOfClass:[NSString class]] || !u.length) return NO;
-    static NSArray *paths;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        paths = @[@"/tiktok/story/view/report/v1", @"/tiktok/v1/story/highlight/collection/view/report",
-                  @"/tiktok/v1/activity_status/report", @"/aweme/v2/follow/feed/visit_report",
-                  @"/tiktok/user/profile/view_record/add/v1"];
-    });
-    for (NSString *p in paths) if ([u containsString:p]) return YES;
+static InfinitokGhostFeature InfinitokGhostURLFeature(NSString *url) {
+    if (![url isKindOfClass:[NSString class]] || !url.length) return InfinitokGhostFeatureCount;
+    if ([url containsString:@"/tiktok/story/view/report/v1"] ||
+        [url containsString:@"/tiktok/v1/story/highlight/collection/view/report"]) {
+        return InfinitokGhostStoryViews;
+    }
+    if ([url containsString:@"/tiktok/user/profile/view_record/add/v1"]) return InfinitokGhostProfileViews;
+    if ([url containsString:@"/tiktok/v1/activity_status/report"]) return InfinitokGhostOnlineStatus;
+    if ([url containsString:@"/aweme/v2/follow/feed/visit_report"]) return InfinitokGhostFriendsFeed;
+    return InfinitokGhostFeatureCount;
+}
+
+static char kInfinitokGhostRequestTarget;
+
+static NSString *InfinitokGhostRequestUserID(id request, NSDictionary *query, NSArray<NSString *> *keys) {
+    for (NSString *key in keys) {
+        NSString *userID = InfinitokGhostID(query[key]);
+        if (userID.length) return userID;
+        for (NSString *parameter in @[@"params", @"parameters", @"bodyParameters"]) {
+            userID = InfinitokGhostID(InfinitokGhostField(InfinitokGhostField(request, parameter), key));
+            if (userID.length) return userID;
+        }
+    }
+    return nil;
+}
+
+static BOOL InfinitokGhostBlocksRequest(id request, NSString *url) {
+    InfinitokGhostFeature feature = InfinitokGhostURLFeature(url);
+    if (feature == InfinitokGhostFeatureCount || ![BHIManager ghostFeatureEnabled:feature]) return NO;
+    if (feature != InfinitokGhostStoryViews && feature != InfinitokGhostProfileViews) return YES;
+    if (![BHIManager ghostExcludedUserIDs].count) return YES;
+
+    NSArray<NSString *> *targetKeys = feature == InfinitokGhostStoryViews
+        ? @[@"author_id", @"author_uid", @"story_author_id", @"target_uid", @"to_uid"]
+        : @[@"target_user_id", @"target_uid", @"viewed_user_id", @"to_user_id", @"to_uid"];
+    NSMutableDictionary *query = [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in [NSURLComponents componentsWithString:url].queryItems) {
+        if (item.value.length) query[item.name] = item.value;
+    }
+    NSString *userID = InfinitokGhostRequestUserID(request, query, targetKeys)
+        ?: objc_getAssociatedObject(request, &kInfinitokGhostRequestTarget)
+        ?: NSThread.currentThread.threadDictionary[InfinitokGhostScopeKey(feature)];
+    if (!userID.length) {
+        userID = InfinitokGhostRequestUserID(request, query, @[@"user_id", @"uid"]);
+        NSString *currentID = InfinitokGhostFirstID([%c(AWEUser) currentUser], @[@"userID", @"uid"]);
+        if ([userID isEqualToString:currentID]) return YES;
+    }
+    if (![BHIManager isGhostUserExcluded:userID]) return YES;
+    objc_setAssociatedObject(request, &kInfinitokGhostRequestTarget, userID, OBJC_ASSOCIATION_COPY_NONATOMIC);
     return NO;
 }
 
-static void InfinitokGhostNoop(NSString *clsName, NSString *selName, BOOL meta) {
-    Class cls = NSClassFromString(clsName);
-    if (!cls) { ITDebug("ghost", @"missing class %@", clsName); return; }
-    SEL sel = NSSelectorFromString(selName);
-    Class target = meta ? object_getClass(cls) : cls;
-    if (!class_getInstanceMethod(target, sel)) { ITDebug("ghost", @"missing %@%@ %@", meta ? @"+" : @"-", clsName, selName); return; }
-    __block IMP orig = NULL;
+typedef NS_ENUM(NSUInteger, InfinitokGhostArgument) {
+    InfinitokGhostNoArgument,
+    InfinitokGhostStoryModel,
+    InfinitokGhostAuthorArgument,
+    InfinitokGhostStoryReceiver,
+    InfinitokGhostChatConversation,
+    InfinitokGhostChatBatch,
+    InfinitokGhostChatUpdate
+};
 
-    orig = InfinitokReplaceInstance(target, sel, ^uintptr_t(id self_, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6) {
-        if ([BHIManager ghostMode]) return 0;
-        return orig ? ((uintptr_t (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))orig)(self_, sel, a1, a2, a3, a4, a5, a6) : 0;
+static void InfinitokGhostHook(NSString *className, NSString *selectorName, BOOL classMethod,
+                               InfinitokGhostFeature feature, InfinitokGhostArgument argument) {
+    Class cls = NSClassFromString(className);
+    Class target = classMethod ? object_getClass(cls) : cls;
+    SEL selector = NSSelectorFromString(selectorName);
+    Method method = target ? class_getInstanceMethod(target, selector) : NULL;
+    if (!method) return;
+
+    // These selectors use only general-purpose ARM64 argument registers.
+    NSUInteger argumentCount = method_getNumberOfArguments(method);
+    if (argumentCount > 8) return;
+    for (NSUInteger index = 2; index < argumentCount; index++) {
+        char *type = method_copyArgumentType(method, (unsigned int)index);
+        BOOL compatible = type && strchr("@#:^*cCsSiIlLqQB", type[0]);
+        free(type);
+        if (!compatible) return;
+    }
+    char *returnType = method_copyReturnType(method);
+    BOOL compatibleReturn = returnType && strchr("v@#:^*cCsSiIlLqQB", returnType[0]);
+    free(returnType);
+    if (!compatibleReturn) return;
+
+    char *firstType = argumentCount > 2 ? method_copyArgumentType(method, 2) : NULL;
+    char *secondType = argumentCount > 3 ? method_copyArgumentType(method, 3) : NULL;
+    const BOOL firstIsObject = firstType && firstType[0] == '@';
+    const char authorType = secondType ? secondType[0] : 0;
+    free(firstType);
+    free(secondType);
+
+    __block IMP original = NULL;
+    original = InfinitokReplaceInstance(target, selector, ^uintptr_t(id receiver, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6) {
+        if (!original) return 0;
+        if (![BHIManager ghostFeatureEnabled:feature]) {
+            return ((uintptr_t (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))original)(receiver, selector, a1, a2, a3, a4, a5, a6);
+        }
+        if (argument == InfinitokGhostNoArgument || ![BHIManager ghostExcludedUserIDs].count) return 0;
+
+        id first = firstIsObject ? (__bridge id)(void *)a1 : nil;
+        NSString *userID = nil;
+        switch (argument) {
+            case InfinitokGhostStoryModel:
+                userID = InfinitokGhostStoryAuthorID(first);
+                break;
+            case InfinitokGhostAuthorArgument:
+                if (authorType == '@') userID = InfinitokGhostID((__bridge id)(void *)a2);
+                else if ((authorType == 'q' || authorType == 'Q') && a2) {
+                    userID = [NSString stringWithFormat:@"%llu", (unsigned long long)a2];
+                }
+                break;
+            case InfinitokGhostStoryReceiver:
+                userID = InfinitokGhostStoryAuthorID(receiver);
+                break;
+            case InfinitokGhostChatConversation:
+            case InfinitokGhostChatUpdate:
+                userID = InfinitokGhostChatPeerID(first, 3);
+                break;
+            case InfinitokGhostChatBatch:
+            case InfinitokGhostNoArgument:
+                break;
+        }
+
+        if (argument == InfinitokGhostChatBatch &&
+            ([first isKindOfClass:[NSArray class]] || [first isKindOfClass:[NSSet class]])) {
+            NSMutableArray *allowed = [NSMutableArray array];
+            for (id conversation in first) {
+                if ([BHIManager isGhostUserExcluded:InfinitokGhostChatPeerID(conversation, 3)]) {
+                    [allowed addObject:conversation];
+                }
+            }
+            if (!allowed.count) return 0;
+            id filtered = [first isKindOfClass:[NSSet class]] ? [NSSet setWithArray:allowed] : [allowed copy];
+            return ((uintptr_t (*)(id, SEL, id, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))original)(receiver, selector, filtered, a2, a3, a4, a5, a6);
+        }
+        if (!InfinitokGhostAllowsTarget(feature, userID)) return 0;
+
+        __block uintptr_t result = 0;
+        InfinitokGhostWithTarget(feature, userID, ^{
+            result = ((uintptr_t (*)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))original)(receiver, selector, a1, a2, a3, a4, a5, a6);
+        });
+        return result;
     });
-    ITDebug("ghost", @"hooked %@%@ %@", meta ? @"+" : @"-", clsName, selName);
 }
 
 static void InfinitokInstallGhostMode(void) {
-    static const char *list[][3] = {
-        {"TTKRichContentMarkReadService", "markAsRead:", "-"},
-        {"TTKStoryManager", "_reportStoryRead:authorID:unlocked:retryCnt:", "-"},
-        {"TTKStoryManager", "reportMarkRead:", "-"},
-        {"TTKStoryManager", "retryReportMarkReadIfNeeded:", "-"},
-        {"TTKStoryManager", "markStoryReaded:", "-"},
-        {"TTKStoryNetworkService", "reportViewHighlightCollectionWithCollectionID:completion:", "+"},
-        {"TTKGetUserStoryRequestModel", "setAllReadGids:", "-"},
-        {"TTKStoryDetailEntranceRequestModel", "setAllReadGids:", "-"},
-        {"TTKFriendsPlayedVideosRecorder", "recordForAwemeId:", "-"},
-        {"TTKFriendsPlayedVideosRecorder", "insertOrReplaceRecordToDatabase:", "-"},
-        {"TTKNoticeRepostItemListDataController", "postViewedAwemeIDsBeforeFeedContainerDisappear", "-"},
-        {"TIMMessageMarkAsReadOperator", "clientMarkConversationAsRead:sendToServer:", "-"},
-        {"TIMMessageMarkAsReadOperator", "clientMarkAllConversationsAsReadWithSendToServer:", "-"},
-        {"TIMMessageMarkAsReadOperator", "clientBatchMarkConversationsAsRead:sendToServer:", "-"},
-        {"TIMMessageMarkAsReadOperator", "clientMarkConversationAsRead:tillMessagePullIndex:serverMessageID:sendToServer:", "-"},
-        {"TIMMessageMarkAsReadOperator", "serverMarkConversationAsRead:tillPullIndex:readBadgeCount:trackerReason:", "-"},
-        {"TIMMessageMarkAsReadOperator", "p_sendBatchMarkReadRequestWithUpdate:context:cidToOldFakeUnreadCountMap:", "-"},
-        {"TIMMessageMarkAsReadOperator", "p_clientUpdateReadIndexWithEntry:context:currentReadIndex:currentContentReadIndex:oldFakeUnreadCount:sendToServer:", "-"},
-        {"TIMMessageMarkAsReadOperator", "p_clientBatchUpdateReadIndexWithUpdate:context:cidToOldFakeUnreadCountMap:sendToServer:", "-"},
-        {"AWEIMActivityStatusReportManager", "p_reportActivityStatusIfNeededWithParams:", "-"},
-        {"AWEIMActivityStatusReportManager", "p_reportActivityStatusWithParams:", "-"},
-        {"AWEIMActivityStatusReportManager", "p_enableReportOnlineStatus", "-"},
-        {"AWEIMActivityStatusReportManager", "reportActivityStatusForRegularIfNeeded", "-"},
-        {"AWEIMActivityStatusReportManager", "reportActivityStatusForColdLaunchIfNeeded", "-"},
-        {"AWEIMActivityStatusReportManager", "reportActivityStatusForSwitchAccountIfNeeded", "-"},
-        {"AWEIMActivityStatusReportManager", "reportActivityStatusForEnableActivityStatusSwitchIfNeeded", "-"},
-        {"AWEIMActivityStatusReportManager", "reportActivityStatusForEnableActivityStatusPushSwitchIfNeeded", "-"},
-        {"AWEIMActivityStatusReportManager", "p_reportOnlineIfNeededWithScene:", "-"},
-        {"AWEIMActivityStatusReportNetworkService", "requestReportCurrentUserActivityStatusWithType:sceneType:onCompletion:", "+"},
-        {"TIMOInputStatusManager", "sendInputStatusWithConversationID:inputStatus:", "-"},
-        {"TTKTypingFeatureTracker", "reportInputEventsWithContextParams:", "-"},
+    static const struct {
+        const char *className;
+        const char *selectorName;
+        InfinitokGhostFeature feature;
+        InfinitokGhostArgument argument;
+        BOOL classMethod;
+    } hooks[] = {
+        {"TTKRichContentMarkReadService", "markAsRead:", InfinitokGhostStoryViews, InfinitokGhostStoryModel, NO},
+        {"TTKStoryManager", "_reportStoryRead:authorID:unlocked:retryCnt:", InfinitokGhostStoryViews, InfinitokGhostAuthorArgument, NO},
+        {"TTKStoryManager", "reportMarkRead:", InfinitokGhostStoryViews, InfinitokGhostStoryModel, NO},
+        {"TTKStoryManager", "retryReportMarkReadIfNeeded:", InfinitokGhostStoryViews, InfinitokGhostStoryModel, NO},
+        {"TTKStoryManager", "markStoryReaded:", InfinitokGhostStoryViews, InfinitokGhostStoryModel, NO},
+        {"TTKStoryNetworkService", "reportViewHighlightCollectionWithCollectionID:completion:", InfinitokGhostStoryViews, InfinitokGhostStoryReceiver, YES},
+        {"TTKGetUserStoryRequestModel", "setAllReadGids:", InfinitokGhostStoryViews, InfinitokGhostStoryReceiver, NO},
+        {"TTKStoryDetailEntranceRequestModel", "setAllReadGids:", InfinitokGhostStoryViews, InfinitokGhostStoryReceiver, NO},
+        {"TTKFriendsPlayedVideosRecorder", "recordForAwemeId:", InfinitokGhostFriendsFeed, InfinitokGhostNoArgument, NO},
+        {"TTKFriendsPlayedVideosRecorder", "insertOrReplaceRecordToDatabase:", InfinitokGhostFriendsFeed, InfinitokGhostNoArgument, NO},
+        {"TTKNoticeRepostItemListDataController", "postViewedAwemeIDsBeforeFeedContainerDisappear", InfinitokGhostRepostViews, InfinitokGhostNoArgument, NO},
+        {"TIMMessageMarkAsReadOperator", "clientMarkConversationAsRead:sendToServer:", InfinitokGhostReadReceipts, InfinitokGhostChatConversation, NO},
+        {"TIMMessageMarkAsReadOperator", "clientMarkAllConversationsAsReadWithSendToServer:", InfinitokGhostReadReceipts, InfinitokGhostNoArgument, NO},
+        {"TIMMessageMarkAsReadOperator", "clientBatchMarkConversationsAsRead:sendToServer:", InfinitokGhostReadReceipts, InfinitokGhostChatBatch, NO},
+        {"TIMMessageMarkAsReadOperator", "clientMarkConversationAsRead:tillMessagePullIndex:serverMessageID:sendToServer:", InfinitokGhostReadReceipts, InfinitokGhostChatConversation, NO},
+        {"TIMMessageMarkAsReadOperator", "serverMarkConversationAsRead:tillPullIndex:readBadgeCount:trackerReason:", InfinitokGhostReadReceipts, InfinitokGhostChatConversation, NO},
+        {"TIMMessageMarkAsReadOperator", "p_sendBatchMarkReadRequestWithUpdate:context:cidToOldFakeUnreadCountMap:", InfinitokGhostReadReceipts, InfinitokGhostChatUpdate, NO},
+        {"TIMMessageMarkAsReadOperator", "p_clientUpdateReadIndexWithEntry:context:currentReadIndex:currentContentReadIndex:oldFakeUnreadCount:sendToServer:", InfinitokGhostReadReceipts, InfinitokGhostChatUpdate, NO},
+        {"TIMMessageMarkAsReadOperator", "p_clientBatchUpdateReadIndexWithUpdate:context:cidToOldFakeUnreadCountMap:sendToServer:", InfinitokGhostReadReceipts, InfinitokGhostChatUpdate, NO},
+        {"AWEIMActivityStatusReportManager", "p_reportActivityStatusIfNeededWithParams:", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, NO},
+        {"AWEIMActivityStatusReportManager", "p_reportActivityStatusWithParams:", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, NO},
+        {"AWEIMActivityStatusReportManager", "p_enableReportOnlineStatus", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, NO},
+        {"AWEIMActivityStatusReportManager", "reportActivityStatusForRegularIfNeeded", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, NO},
+        {"AWEIMActivityStatusReportManager", "reportActivityStatusForColdLaunchIfNeeded", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, NO},
+        {"AWEIMActivityStatusReportManager", "reportActivityStatusForSwitchAccountIfNeeded", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, NO},
+        {"AWEIMActivityStatusReportManager", "reportActivityStatusForEnableActivityStatusSwitchIfNeeded", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, NO},
+        {"AWEIMActivityStatusReportManager", "reportActivityStatusForEnableActivityStatusPushSwitchIfNeeded", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, NO},
+        {"AWEIMActivityStatusReportManager", "p_reportOnlineIfNeededWithScene:", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, NO},
+        {"AWEIMActivityStatusReportNetworkService", "requestReportCurrentUserActivityStatusWithType:sceneType:onCompletion:", InfinitokGhostOnlineStatus, InfinitokGhostNoArgument, YES},
+        {"TIMOInputStatusManager", "sendInputStatusWithConversationID:inputStatus:", InfinitokGhostTyping, InfinitokGhostChatConversation, NO},
+        {"TTKTypingFeatureTracker", "reportInputEventsWithContextParams:", InfinitokGhostTyping, InfinitokGhostChatConversation, NO},
     };
-    for (size_t i = 0; i < sizeof(list) / sizeof(list[0]); i++)
-        InfinitokGhostNoop(@(list[i][0]), @(list[i][1]), list[i][2][0] == '+');
+    for (NSUInteger i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+        InfinitokGhostHook(@(hooks[i].className), @(hooks[i].selectorName), hooks[i].classMethod,
+                           hooks[i].feature, hooks[i].argument);
+    }
 
-    Class req = NSClassFromString(@"AWENetworkRequest");
-    SEL us = NSSelectorFromString(@"urlString");
-    if (req && class_getInstanceMethod(req, us)) {
-        __block IMP origURL = NULL;
-        origURL = InfinitokReplaceInstance(req, us, ^id(id self_) {
-            id u = ((id (*)(id, SEL))origURL)(self_, us);
-            if ([BHIManager ghostMode] && InfinitokGhostBlocksURL(u)) {
-                ITDebug("ghost", @"blocked request %@", u);
-                return @"infinitok-privacy-blocked://local";
-            }
-            return u;
+    Class requestClass = NSClassFromString(@"AWENetworkRequest");
+    SEL urlSelector = NSSelectorFromString(@"urlString");
+    if (!requestClass || !class_getInstanceMethod(requestClass, urlSelector)) return;
+
+    __block IMP originalURL = NULL;
+    originalURL = InfinitokReplaceInstance(requestClass, urlSelector, ^id(id request) {
+        NSString *url = ((id (*)(id, SEL))originalURL)(request, urlSelector);
+        return InfinitokGhostBlocksRequest(request, url) ? @"infinitok-privacy-blocked://local" : url;
+    });
+    SEL retrySelector = NSSelectorFromString(@"shouldRetryWithError:");
+    if (class_getInstanceMethod(requestClass, retrySelector)) {
+        __block IMP originalRetry = NULL;
+        originalRetry = InfinitokReplaceInstance(requestClass, retrySelector, ^BOOL(id request, NSError *error) {
+            NSString *url = ((id (*)(id, SEL))originalURL)(request, urlSelector);
+            if (InfinitokGhostBlocksRequest(request, url)) return NO;
+            return ((BOOL (*)(id, SEL, id))originalRetry)(request, retrySelector, error);
         });
-        SEL rs = NSSelectorFromString(@"shouldRetryWithError:");
-        if (class_getInstanceMethod(req, rs)) {
-            __block IMP origRetry = NULL;
-            origRetry = InfinitokReplaceInstance(req, rs, ^BOOL(id self_, id err) {
-                if ([BHIManager ghostMode]) {
-                    id u = ((id (*)(id, SEL))origURL)(self_, us);
-                    if (InfinitokGhostBlocksURL(u)) return NO;
-                }
-                return ((BOOL (*)(id, SEL, id))origRetry)(self_, rs, err);
-            });
-        }
-        ITLog("ghost", @"AWENetworkRequest URL blocking installed");
-    } else {
-        ITLog("ghost", @"AWENetworkRequest urlString missing");
     }
 }
 

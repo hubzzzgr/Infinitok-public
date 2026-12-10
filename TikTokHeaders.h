@@ -441,6 +441,11 @@
 @property (nonatomic, strong, readwrite) UILabel *countLabel;
 @end
 
+@interface TTKTabBarLiquidGlassConfig : NSObject
++ (BOOL)liquidGlassABEnabled;
++ (BOOL)isLiquidGlassTabBarAllowed;
+@end
+
 @interface TTKProfileViewsVisitor : NSObject
 - (void)reportProfileView;
 @end
