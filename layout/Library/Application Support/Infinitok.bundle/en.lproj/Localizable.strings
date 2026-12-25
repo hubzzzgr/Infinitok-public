@@ -271,6 +271,10 @@
 "ghost.hide_online_status" = "Hide Online Status";
 "ghost.hide_friends_feed_views" = "Hide Friends Feed Views";
 "ghost.hide_repost_views" = "Hide Repost Views";
+"ghost.send_read_receipt" = "Send Read Receipt";
+"ghost.send_story_seen" = "Mark Story Seen";
+"ghost.receipt_requested" = "Send Requested";
+"ghost.receipt_unavailable" = "Nothing to Send";
 "settings.liquid_glass_tab_bar.title" = "Enable Liquid Glass Tab Bar";
 "settings.liquid_glass_tab_bar.detail" = "Use Liquid Glass on eligible devices. Restart TikTok after changing this setting.";
 "settings.offline_video_picker.title" = "Choose Download Quantity";
